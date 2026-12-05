@@ -74,13 +74,26 @@ add_series() {
 }
 
 # --- import everything the service can now place ---------------------------
+# $4 = "quiet-unknown" on the first pass.
+#
+# A film the service has never seen is always rejected as "Unknown Movie"
+# before we add it, so reporting that on the first pass makes every single
+# successful import look like a failure -- which is exactly how it read.
+# Unknown-title rejections are only worth printing once we have tried and
+# failed to add the title.
 import_ready() {
-  local base="$1" key="$2" kind="$3" cands payload n
+  local base="$1" key="$2" kind="$3" mode="${4:-}" cands payload n
   cands="$(arr_get "$base" "/api/v3/manualimport?folder=$(jq -rn --arg v "$INBOX" '$v|@uri')&filterExistingFiles=false" "$key" 2>/dev/null || echo '[]')"
 
-  # Report anything the service refuses, so failures aren't silent.
-  printf '%s' "$cands" | jq -r '.[] | select((.rejections|length) > 0)
-    | "  SKIPPED " + (.path|split("/")|last) + " -- " + ([.rejections[].reason]|join("; "))' || true
+  # Report anything the service refuses, so real failures aren't silent.
+  printf '%s' "$cands" | jq -r --arg mode "$mode" '
+    .[]
+    | select((.rejections|length) > 0)
+    | . as $c
+    | [.rejections[].reason] as $reasons
+    | select(($mode != "quiet-unknown")
+             or ([$reasons[] | select(test("^Unknown "))] | length) == 0)
+    | "  SKIPPED " + ($c.path|split("/")|last) + " -- " + ($reasons|join("; "))' || true
 
   if [ "$kind" = movie ]; then
     payload="$(printf '%s' "$cands" | jq '[.[] | select(.movie != null and (.rejections|length) == 0)
@@ -110,8 +123,9 @@ for svc in radarr sonarr; do
 
   log "$NAME: looking at the inbox..."
 
-  # First pass: anything already matchable gets imported.
-  import_ready "$BASE" "$KEY" "$KIND"
+  # First pass: anything already matchable gets imported. Unknown titles are
+  # expected here and handled next, so don't report them yet.
+  import_ready "$BASE" "$KEY" "$KIND" quiet-unknown
 
   # Then try to add titles for files that matched nothing, and import those.
   unmatched="$(arr_get "$BASE" "/api/v3/manualimport?folder=$(jq -rn --arg v "$INBOX" '$v|@uri')&filterExistingFiles=false" "$KEY" 2>/dev/null \
@@ -133,8 +147,11 @@ for svc in radarr sonarr; do
     fi
   done <<< "$unmatched"
 
-  # Newly added titles need a second pass to actually place their files.
-  [ "$added" = 1 ] && import_ready "$BASE" "$KEY" "$KIND"
+  # Second pass places the files of anything just added. Report everything
+  # still unresolved here -- by now an unknown title is a real failure.
+  if [ "$added" = 1 ]; then
+    import_ready "$BASE" "$KEY" "$KIND"
+  fi
 done
 
 log "Done."
