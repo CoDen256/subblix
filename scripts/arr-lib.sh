@@ -9,13 +9,24 @@ arr_key() {
   grep -oE "<ApiKey>[^<]+</ApiKey>" "$cfg" 2>/dev/null | sed 's/<[^>]*>//g'
 }
 
-arr_wait() {
-  local base="$1" name="$2" i
-  for i in $(seq 1 60); do
-    curl -fsS -o /dev/null "$base/ping" 2>/dev/null && return 0
+# Wait for a service to have written its config.xml AND be answering.
+#
+# `After=radarr.service` only means "started after", not "ready". On a first
+# boot Radarr takes the better part of a minute to generate config.xml, so
+# provisioning used to find no API key, skip, and -- being a successful
+# oneshot with RemainAfterExit -- never try again. The result was a server
+# with no root folders and renaming left off, silently.
+arr_ready() {
+  local cfg="$1" base="$2" name="$3" key _i
+  for _i in $(seq 1 "${ARR_READY_TIMEOUT:-90}"); do
+    key="$(arr_key "$cfg" 2>/dev/null || true)"
+    if [ -n "$key" ] && curl -fsS -o /dev/null "$base/api/v3/system/status" -H "X-Api-Key: $key" 2>/dev/null; then
+      printf '%s' "$key"
+      return 0
+    fi
     sleep 2
   done
-  echo "[$name] did not come up at $base" >&2
+  echo "[$name] not ready after $(( ${ARR_READY_TIMEOUT:-90} * 2 ))s" >&2
   return 1
 }
 

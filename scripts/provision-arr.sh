@@ -18,6 +18,7 @@ SONARR_URL="${SONARR_URL:-http://127.0.0.1:8989}"
 RADARR_CONFIG="${RADARR_CONFIG:-/var/lib/radarr/.config/Radarr/config.xml}"
 SONARR_CONFIG="${SONARR_CONFIG:-/var/lib/sonarr/.config/NzbDrone/config.xml}"
 
+FAILED=0
 log()  { echo "[provision-arr] $*"; }
 warn() { echo "[provision-arr] WARNING: $*" >&2; }
 
@@ -63,14 +64,20 @@ for svc in radarr sonarr; do
     BASE="$SONARR_URL"; CFG="$SONARR_CONFIG"; ROOT="$SHOWS_DIR"; NAME="Sonarr"
   fi
 
-  if ! KEY="$(arr_key "$CFG")" || [ -z "$KEY" ]; then
-    warn "$NAME: no API key at $CFG yet -- is the service running? Skipping."
+  if ! KEY="$(arr_ready "$CFG" "$BASE" "$NAME")"; then
+    warn "$NAME: never became ready. Re-run with: sudo systemctl restart arr-provision"
+    FAILED=1
     continue
   fi
-  arr_wait "$BASE" "$NAME" || { warn "$NAME: not responding, skipping."; continue; }
 
   ensure_root_folder "$BASE" "$KEY" "$ROOT" "$NAME"
   ensure_naming "$BASE" "$KEY" "$NAME"
 done
 
+if [ "$FAILED" = 1 ]; then
+  # Fail the unit so it is not marked done-forever by RemainAfterExit, and so
+  # the problem is visible in `systemctl status` rather than buried in a log.
+  echo "[provision-arr] Finished with errors." >&2
+  exit 1
+fi
 log "Done."

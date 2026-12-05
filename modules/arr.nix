@@ -4,8 +4,9 @@ let
     MOVIES_DIR = settings.moviesDir;
     SHOWS_DIR = settings.showsDir;
     INBOX = settings.inboxDir;
-    RADARR_URL = "http://127.0.0.1:${toString settings.radarrPort}";
-    SONARR_URL = "http://127.0.0.1:${toString settings.sonarrPort}";
+    # Must include the urlbase set below, or every API call 404s.
+    RADARR_URL = "http://127.0.0.1:${toString settings.radarrPort}/radarr";
+    SONARR_URL = "http://127.0.0.1:${toString settings.sonarrPort}/sonarr";
     # Follow the module's dataDir rather than relying on the scripts' guesses,
     # so changing dataDir can't silently break provisioning. Note nixpkgs uses
     # the legacy "NzbDrone" directory name even for Sonarr v4.
