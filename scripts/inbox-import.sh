@@ -58,13 +58,29 @@ film_term() {
 }
 
 # --- add a title to a library so its file can be imported ------------------
+# Returns the library id for this title, adding it if necessary.
+#
+# Must handle "already in the library": on a re-run the title is present but
+# its file is still stranded (Radarr cannot parse the filename), so a plain
+# POST fails with "already been added", we record no id, and the file sits
+# there forever. Looking up the existing id first is what makes re-running
+# actually fix things.
 add_movie() {
-  local base="$1" key="$2" root="$3" term="$4" qp
-  qp="$(arr_get "$base" "/api/v3/qualityprofile" "$key" | jq -r '.[0].id')"
-  local found
+  local base="$1" key="$2" root="$3" term="$4" qp found tmdb existing created
   found="$(arr_get "$base" "/api/v3/movie/lookup?term=$(jq -rn --arg v "$term" '$v|@uri')" "$key" \
            | jq -r '[.[] | select(.tmdbId != null)][0] // empty')"
   [ -n "$found" ] || { warn "no match for film: $term"; return 1; }
+  tmdb="$(printf '%s' "$found" | jq -r .tmdbId)"
+
+  existing="$(arr_get "$base" "/api/v3/movie" "$key" \
+              | jq -r --argjson t "$tmdb" '[.[] | select(.tmdbId == $t)][0].id // empty')"
+  if [ -n "$existing" ]; then
+    log "  already in library: $(printf '%s' "$found" | jq -r '.title + " (" + (.year|tostring) + ")"')"
+    printf '%s' "$existing"
+    return 0
+  fi
+
+  qp="$(arr_get "$base" "/api/v3/qualityprofile" "$key" | jq -r '.[0].id')"
   local body
   body="$(jq -n --argjson m "$found" --arg root "$root" --argjson qp "$qp" '{
     tmdbId: $m.tmdbId, title: $m.title, year: $m.year,
@@ -72,19 +88,27 @@ add_movie() {
     monitored: false, minimumAvailability: "released",
     addOptions: { searchForMovie: false }
   }')"
-  local created
   created="$(arr_post "$base" "/api/v3/movie" "$key" "$body" 2>/dev/null)" || return 1
   log "  added film: $(printf '%s' "$found" | jq -r '.title + " (" + (.year|tostring) + ")"')"
-  printf '%s' "$created" | jq -r '.id // empty' 
+  printf '%s' "$created" | jq -r '.id // empty'
 }
 
 add_series() {
-  local base="$1" key="$2" root="$3" term="$4" qp
-  qp="$(arr_get "$base" "/api/v3/qualityprofile" "$key" | jq -r '.[0].id')"
-  local found
+  local base="$1" key="$2" root="$3" term="$4" qp found tvdb existing created
   found="$(arr_get "$base" "/api/v3/series/lookup?term=$(jq -rn --arg v "$term" '$v|@uri')" "$key" \
            | jq -r '[.[] | select(.tvdbId != null and .tvdbId > 0)][0] // empty')"
   [ -n "$found" ] || { warn "no match for series: $term"; return 1; }
+  tvdb="$(printf '%s' "$found" | jq -r .tvdbId)"
+
+  existing="$(arr_get "$base" "/api/v3/series" "$key" \
+              | jq -r --argjson t "$tvdb" '[.[] | select(.tvdbId == $t)][0].id // empty')"
+  if [ -n "$existing" ]; then
+    log "  already in library: $(printf '%s' "$found" | jq -r .title)"
+    printf '%s' "$existing"
+    return 0
+  fi
+
+  qp="$(arr_get "$base" "/api/v3/qualityprofile" "$key" | jq -r '.[0].id')"
   local body
   body="$(jq -n --argjson s "$found" --arg root "$root" --argjson qp "$qp" '{
     tvdbId: $s.tvdbId, title: $s.title,
@@ -92,10 +116,9 @@ add_series() {
     monitored: false, seasonFolder: true,
     addOptions: { searchForMissingEpisodes: false }
   }')"
-  local created
   created="$(arr_post "$base" "/api/v3/series" "$key" "$body" 2>/dev/null)" || return 1
   log "  added series: $(printf '%s' "$found" | jq -r .title)"
-  printf '%s' "$created" | jq -r '.id // empty' 
+  printf '%s' "$created" | jq -r '.id // empty'
 }
 
 # --- import everything the service can now place ---------------------------
