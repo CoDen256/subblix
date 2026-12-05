@@ -36,6 +36,27 @@ looks_like_episode() {
   printf '%s' "$1" | grep -qiE 's[0-9]{1,2}[ ._-]?e[0-9]{1,3}|[0-9]{1,2}x[0-9]{2}'
 }
 
+# Turn a release filename into a search term: "Title Year".
+#
+# The year is the strongest signal TMDb has, so find it and discard
+# everything after -- that removes resolution, codec, channel count, release
+# group and edition tags (REMASTERED, Directors Cut, Criterion, UHD, Dual
+# Audio) in one step, instead of chasing an endless list of them.
+#
+# Channel and group markers are stripped FIRST, while separators are still
+# dots: "@BM_Links.Borat.2006..." only yields "Borat" if "@BM_Links." goes
+# before dots become spaces. Brackets are dropped at the end so a name like
+# "Anatomy of a Fall (2023)" doesn't leave a stray paren in the term.
+film_term() {
+  printf '%s' "$1" \
+    | sed -E 's/\.(mkv|mp4|avi|m4v|webm)$//I' \
+    | sed -E 's/^\[[^]]*\][._[:space:]]*//' \
+    | sed -E 's/^@[^[:space:]]*[[:space:]]+//; s/^@[^.]*\.//' \
+    | sed -E 's/[._]+/ /g; s/[[:space:]]+/ /g; s/^ //; s/ $//' \
+    | sed -E 's/^(.*[^0-9])((19|20)[0-9]{2})([^0-9].*)?$/\1\2/' \
+    | sed -E 's/[][(){}]//g; s/[[:space:]]+/ /g; s/^ //; s/ $//'
+}
+
 # --- add a title to a library so its file can be imported ------------------
 add_movie() {
   local base="$1" key="$2" root="$3" term="$4" qp
@@ -137,8 +158,7 @@ for svc in radarr sonarr; do
     bn="$(basename "$f")"
     if [ "$KIND" = movie ]; then
       looks_like_episode "$bn" && continue       # leave TV for Sonarr
-      # Strip from the year or quality marker onwards to get a search term.
-      term="$(printf '%s' "$bn" | sed -E 's/\.(mkv|mp4|avi|m4v|webm)$//I; s/[._]/ /g; s/ (1080p|720p|2160p|480p|BluRay|WEBRip|WEB-DL|HDTV|x264|x265|HEVC).*$//I')"
+      term="$(film_term "$bn")"
       add_movie "$BASE" "$KEY" "$ROOT" "$term" && added=1
     else
       looks_like_episode "$bn" || continue       # leave films for Radarr
