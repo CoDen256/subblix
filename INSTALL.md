@@ -474,14 +474,31 @@ If a film is matched to the wrong title, fix it in Radarr's web UI
 
 ### The web UIs
 
+Everything lives under one address, no port numbers to remember:
+
 | | Where | For |
 |---|---|---|
-| Radarr | `http://media.local:7878` | films — fix a mismatch, rename, see what you have |
-| Sonarr | `http://media.local:8989` | TV — same, plus which episodes are missing |
-| Bazarr | `http://media.local:6767` | subtitles — search, pick, auto-download |
+| Jellyfin | `http://media.local/` | watching |
+| Radarr | `http://media.local/radarr` | films — fix a mismatch, rename, see what you have |
+| Sonarr | `http://media.local/sonarr` | TV — same, plus which episodes are missing |
+| Bazarr | `http://media.local/bazarr` | subtitles — search, pick, auto-download |
+| File Browser | `http://media.local/files` | uploading |
 
-All three are set up **without indexers or download clients** — they only
-organise files you put in the inbox yourself.
+The direct ports (`:7878`, `:8989`, `:6767`, `:8080`, `:8096`) all keep
+working too.
+
+All three *arr services are set up **without indexers or download clients** —
+they only organise files you put in the inbox yourself.
+
+> **Two of them need their base path set once, by hand.** An app behind a
+> subpath has to know its own prefix or it writes links pointing at `/` and
+> breaks as soon as you click something. Radarr and Sonarr are configured for
+> you; Bazarr and File Browser have no setting this repo can declare:
+>
+> - **Bazarr** → Settings → General → *Base URL* = `/bazarr`, save, restart
+> - **File Browser** → Settings → Global → *Base URL* = `/files`
+>
+> Until you do, use their direct ports (`:6767`, `:8080`).
 
 ### Connecting Bazarr (one-time)
 
@@ -493,6 +510,23 @@ ssh coden@media.local arr-keys
 
 Then in Bazarr → **Settings → Radarr** (and **Sonarr**): enable, set host
 `127.0.0.1`, the port and API key printed above, and save.
+
+### Bazarr subtitle languages
+
+Bazarr → **Settings → Languages**:
+
+1. Under *Languages Filter*, add **Norwegian**, **German** and **English**.
+2. Create a *Language Profile* containing all three, and set it as the
+   default for both Radarr and Sonarr.
+
+Bazarr will then keep all three languages for everything, which is simpler
+than conditioning on each film's original language — and harmless, since an
+unwanted subtitle just sits unselected in the picker.
+
+> **Set the profile to prefer SRT.** Bazarr will happily download `.ass`
+> subtitles if they score highest, and those render to a canvas that the
+> hover-translate extension cannot read. The server's extractor converts
+> embedded `.ass` tracks, but it does not touch ones Bazarr downloads.
 
 ---
 
@@ -695,7 +729,7 @@ Usually memory pressure while building Jellyfin's web interface. Re-run the
 | Films on disk | `/srv/media/movies` |
 | TV on disk | `/srv/media/shows` |
 | Drop new files here | `/srv/media/inbox` |
-| Radarr / Sonarr / Bazarr | `:7878` / `:8989` / `:6767` |
+| Radarr / Sonarr / Bazarr | `/radarr` `/sonarr` `/bazarr` (or `:7878` `:8989` `:6767`) |
 | Your passwords | `/var/lib/secrets/` (never in git) |
 
 If a name doesn't resolve from some device, try `media.lan` instead, or fall

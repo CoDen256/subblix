@@ -36,6 +36,7 @@ lib.mkIf settings.enableArr {
     group = "media";
     openFirewall = false;              # ports opened together in network.nix
     settings.server.port = settings.radarrPort;
+    settings.server.urlbase = "/radarr";
   };
 
   services.sonarr = {
@@ -43,6 +44,7 @@ lib.mkIf settings.enableArr {
     group = "media";
     openFirewall = false;
     settings.server.port = settings.sonarrPort;
+    settings.server.urlbase = "/sonarr";
   };
 
   services.bazarr = {
