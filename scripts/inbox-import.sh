@@ -72,8 +72,10 @@ add_movie() {
     monitored: false, minimumAvailability: "released",
     addOptions: { searchForMovie: false }
   }')"
-  arr_post "$base" "/api/v3/movie" "$key" "$body" >/dev/null 2>&1 \
-    && log "  added film: $(printf '%s' "$found" | jq -r '.title + " (" + (.year|tostring) + ")"')"
+  local created
+  created="$(arr_post "$base" "/api/v3/movie" "$key" "$body" 2>/dev/null)" || return 1
+  log "  added film: $(printf '%s' "$found" | jq -r '.title + " (" + (.year|tostring) + ")"')"
+  printf '%s' "$created" | jq -r '.id // empty' 
 }
 
 add_series() {
@@ -90,8 +92,10 @@ add_series() {
     monitored: false, seasonFolder: true,
     addOptions: { searchForMissingEpisodes: false }
   }')"
-  arr_post "$base" "/api/v3/series" "$key" "$body" >/dev/null 2>&1 \
-    && log "  added series: $(printf '%s' "$found" | jq -r .title)"
+  local created
+  created="$(arr_post "$base" "/api/v3/series" "$key" "$body" 2>/dev/null)" || return 1
+  log "  added series: $(printf '%s' "$found" | jq -r .title)"
+  printf '%s' "$created" | jq -r '.id // empty' 
 }
 
 # --- import everything the service can now place ---------------------------
@@ -102,8 +106,15 @@ add_series() {
 # successful import look like a failure -- which is exactly how it read.
 # Unknown-title rejections are only worth printing once we have tried and
 # failed to add the title.
+# $5 = optional file of "path<TAB>id" lines.
+#
+# Radarr and Sonarr match a file to a title by parsing the FILENAME, which
+# fails on releases carrying a channel prefix -- "@MoviezzClub The Game 1997
+# ..." stays "Unknown Movie" even after The Game is sitting in the library.
+# We looked the title up ourselves to add it, so we already know the answer;
+# this feeds that id back in rather than leaving the file stranded.
 import_ready() {
-  local base="$1" key="$2" kind="$3" mode="${4:-}" cands payload n
+  local base="$1" key="$2" kind="$3" mode="${4:-}" overrides="${5:-}" cands payload n
   cands="$(arr_get "$base" "/api/v3/manualimport?folder=$(jq -rn --arg v "$INBOX" '$v|@uri')&filterExistingFiles=false" "$key" 2>/dev/null || echo '[]')"
 
   # Report anything the service refuses, so real failures aren't silent.
@@ -116,9 +127,20 @@ import_ready() {
              or ([$reasons[] | select(test("^Unknown "))] | length) == 0)
     | "  SKIPPED " + ($c.path|split("/")|last) + " -- " + ($reasons|join("; "))' || true
 
+  # Build a path->id lookup from anything we added ourselves this run.
+  local ovr='{}'
+  if [ -n "$overrides" ] && [ -s "$overrides" ]; then
+    ovr="$(jq -Rn '[inputs | split("\t") | select(length==2) | {(.[0]): (.[1]|tonumber)}] | add // {}' < "$overrides")"
+  fi
+
   if [ "$kind" = movie ]; then
-    payload="$(printf '%s' "$cands" | jq '[.[] | select(.movie != null and (.rejections|length) == 0)
-      | {path: .path, movieId: .movie.id, quality: .quality, languages: (.languages // [])}]')"
+    payload="$(printf '%s' "$cands" | jq --argjson ovr "$ovr" '[.[]
+      | . as $c
+      | (($c.movie.id) // $ovr[$c.path]) as $mid
+      | select($mid != null)
+      # A rejection is fine if it is only "Unknown Movie" and we supplied the id.
+      | select((($c.rejections // []) | map(select(.reason | test("^Unknown ") | not)) | length) == 0)
+      | {path: $c.path, movieId: $mid, quality: $c.quality, languages: ($c.languages // [])}]')"
   else
     payload="$(printf '%s' "$cands" | jq '[.[] | select(.series != null and (.episodes|length) > 0 and (.rejections|length) == 0)
       | {path: .path, seriesId: .series.id, episodeIds: [.episodes[].id], quality: .quality, languages: (.languages // [])}]')"
@@ -143,6 +165,8 @@ for svc in radarr sonarr; do
   curl -fsS -o /dev/null "$BASE/ping" 2>/dev/null || { warn "$NAME: not responding, skipping."; continue; }
 
   log "$NAME: looking at the inbox..."
+  OVERRIDES="$(mktemp)"
+  trap 'rm -f "$OVERRIDES"' EXIT
 
   # First pass: anything already matchable gets imported. Unknown titles are
   # expected here and handled next, so don't report them yet.
@@ -159,18 +183,21 @@ for svc in radarr sonarr; do
     if [ "$KIND" = movie ]; then
       looks_like_episode "$bn" && continue       # leave TV for Sonarr
       term="$(film_term "$bn")"
-      add_movie "$BASE" "$KEY" "$ROOT" "$term" && added=1
+      if newid="$(add_movie "$BASE" "$KEY" "$ROOT" "$term")" && [ -n "$newid" ]; then
+        added=1
+        printf '%s\t%s\n' "$f" "$newid" >> "$OVERRIDES"
+      fi
     else
       looks_like_episode "$bn" || continue       # leave films for Radarr
       term="$(printf '%s' "$bn" | sed -E 's/[._]/ /g; s/ ?[sS][0-9]{1,2} ?[eE][0-9]{1,3}.*$//; s/ ?[0-9]{1,2}x[0-9]{2}.*$//')"
-      add_series "$BASE" "$KEY" "$ROOT" "$term" && added=1
+      add_series "$BASE" "$KEY" "$ROOT" "$term" >/dev/null && added=1
     fi
   done <<< "$unmatched"
 
   # Second pass places the files of anything just added. Report everything
   # still unresolved here -- by now an unknown title is a real failure.
   if [ "$added" = 1 ]; then
-    import_ready "$BASE" "$KEY" "$KIND"
+    import_ready "$BASE" "$KEY" "$KIND" "" "$OVERRIDES"
   fi
 done
 
