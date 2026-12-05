@@ -43,6 +43,10 @@
       address = "0.0.0.0";
       port = settings.fileBrowserPort;
       root = settings.mediaRoot;
+      # Lets it live behind nginx at /files. Without this it emits absolute
+      # links to "/" and the subpath breaks on the first click. There is no
+      # setting for this in File Browser's UI -- it is config-file only.
+      baseURL = "/files";
     };
   };
 }

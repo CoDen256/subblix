@@ -490,15 +490,15 @@ working too.
 All three *arr services are set up **without indexers or download clients** —
 they only organise files you put in the inbox yourself.
 
-> **Two of them need their base path set once, by hand.** An app behind a
-> subpath has to know its own prefix or it writes links pointing at `/` and
-> breaks as soon as you click something. Radarr and Sonarr are configured for
-> you; Bazarr and File Browser have no setting this repo can declare:
+> **Bazarr needs its base path set once, by hand.** An app behind a subpath
+> has to know its own prefix or it writes links pointing at `/` and breaks as
+> soon as you click something. Radarr, Sonarr and File Browser are configured
+> for you. Bazarr keeps its settings in its own database, so:
 >
-> - **Bazarr** → Settings → General → *Base URL* = `/bazarr`, save, restart
-> - **File Browser** → Settings → Global → *Base URL* = `/files`
+> **Bazarr → Settings → General → Base URL** = `/bazarr`, save, then restart it
+> (`sudo systemctl restart bazarr`).
 >
-> Until you do, use their direct ports (`:6767`, `:8080`).
+> Until then reach it on `http://media.local:6767`.
 
 ### Connecting Bazarr (one-time)
 
@@ -523,10 +523,13 @@ Bazarr will then keep all three languages for everything, which is simpler
 than conditioning on each film's original language — and harmless, since an
 unwanted subtitle just sits unselected in the picker.
 
-> **Set the profile to prefer SRT.** Bazarr will happily download `.ass`
-> subtitles if they score highest, and those render to a canvas that the
-> hover-translate extension cannot read. The server's extractor converts
-> embedded `.ass` tracks, but it does not touch ones Bazarr downloads.
+**Where to set the defaults:** Bazarr → Settings → Languages → *Default
+Settings*. There are two switches there, "Series" and "Movies" — enable both
+and pick your profile. This is in Bazarr, not in Radarr or Sonarr.
+
+> Nothing to configure about subtitle format: Bazarr always writes `.srt`
+> (its save path hardcodes that extension), so everything it downloads is
+> readable by the hover-translate extension.
 
 ---
 
