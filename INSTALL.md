@@ -500,6 +500,35 @@ they only organise files you put in the inbox yourself.
 >
 > Until then reach it on `http://media.local:6767`.
 
+### Adopting a library you already had
+
+Radarr and Sonarr only know about things they imported. Files you put in
+place by hand are invisible to them — and therefore invisible to Bazarr,
+which gets its list from them.
+
+**TV (already in folders):** Sonarr → Series → **Library Import** → point at
+`/srv/media/shows`. It lists each folder, you confirm the match.
+
+**Films (loose files):** Library Import will find **nothing** — it only lists
+sub*folders*, and loose `.mkv` files at the top level aren't folders. It
+reports success having imported zero items, which looks like a bug but isn't.
+
+Use the inbox instead, which handles loose files:
+
+```bash
+# move a film and everything named after it, subtitles included
+cd /srv/media/movies
+sudo mv "The Film Name"* /srv/media/inbox/
+sudo systemctl start inbox-import
+journalctl -u inbox-import -n 20
+```
+
+Do one first and check the result before moving the rest.
+
+> Subtitles travel with the video — `importExtraFiles` is turned on for you by
+> provisioning. It is **off** in a stock install, which would silently leave
+> every `.srt` behind in the inbox.
+
 ### Connecting Bazarr (one-time)
 
 Bazarr needs to be pointed at the other two. Get the keys:

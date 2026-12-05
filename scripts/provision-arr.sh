@@ -57,6 +57,24 @@ ensure_naming() {
   fi
 }
 
+# Carry .srt (and friends) along when a video is imported.
+#
+# OFF by default in both services, which is a quiet data-loss trap here: the
+# video gets moved into the library and every subtitle beside it is left
+# behind in the inbox. Given the whole point of this server is subtitles,
+# that is the wrong default.
+ensure_extra_files() {
+  local base="$1" key="$2" name="$3" body
+  body="$(arr_get "$base" "/api/v3/config/mediamanagement" "$key" | jq '
+    .importExtraFiles = true
+    | .extraFileExtensions = "srt,ass,ssa,sub,idx"')"
+  if arr_put "$base" "/api/v3/config/mediamanagement" "$key" "$body" >/dev/null; then
+    log "$name: subtitle sidecars will be imported alongside videos"
+  else
+    warn "$name: could not enable extra file import"
+  fi
+}
+
 for svc in radarr sonarr; do
   if [ "$svc" = radarr ]; then
     BASE="$RADARR_URL"; CFG="$RADARR_CONFIG"; ROOT="$MOVIES_DIR"; NAME="Radarr"
@@ -72,6 +90,7 @@ for svc in radarr sonarr; do
 
   ensure_root_folder "$BASE" "$KEY" "$ROOT" "$NAME"
   ensure_naming "$BASE" "$KEY" "$NAME"
+  ensure_extra_files "$BASE" "$KEY" "$NAME"
 done
 
 if [ "$FAILED" = 1 ]; then
