@@ -48,6 +48,9 @@
   # episode is catalogued as an individual film.
   moviesDir = "/srv/media/movies";
   showsDir = "/srv/media/shows";
+  # Drop new files here. Radarr and Sonarr pick them up, rename them, and move
+  # them into the folders above in the layout Jellyfin expects.
+  inboxDir = "/srv/media/inbox";
 
   # Languages to KEEP when extracting subtitles out of film files. Anything
   # else embedded in the file is ignored -- some releases carry 20+ tracks.
@@ -66,9 +69,21 @@
   # you don't have to type :8096. The direct port keeps working either way.
   enableHttpProxy = true;
 
+  # --- Library organisation -------------------------------------------------
+  # Radarr (films) and Sonarr (TV) rename and file things automatically;
+  # Bazarr manages subtitles and needs those two to see your library.
+  # NOTE: deliberately set up WITHOUT indexers or download clients -- they are
+  # used here purely to organise files you put in the inbox yourself.
+  enableArr = true;
+  # How often to check the inbox for new files.
+  inboxScanInterval = "*:0/5";
+
   # --- Ports -----------------------------------------------------------------
   jellyfinPort = 8096;
   fileBrowserPort = 8080;
+  radarrPort = 7878;
+  sonarrPort = 8989;
+  bazarrPort = 6767;
 
   # --- Self-update -----------------------------------------------------------
   # The server pulls this repo and rebuilds itself on a schedule.

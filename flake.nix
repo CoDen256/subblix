@@ -31,6 +31,7 @@
           ./modules/ssh.nix
           ./modules/network.nix
           ./modules/proxy.nix
+          ./modules/arr.nix
           ./modules/maintenance.nix
           ./modules/jellyfin.nix
           ./modules/jellyfin-provision.nix

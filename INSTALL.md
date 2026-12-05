@@ -426,6 +426,76 @@ Casting from the Jellyfin phone app also works.
 
 ---
 
+## Adding films and TV: the inbox
+
+Instead of arranging folders by hand, drop files into **`/srv/media/inbox`**.
+Every 5 minutes Radarr and Sonarr look there, work out what each file is, and
+move it into the library correctly named.
+
+```
+inbox/Der.Untergang.2004.1080p.BluRay.x264.mkv
+   ↓
+movies/Downfall (2004)/Downfall (2004) Bluray-1080p.mkv
+
+inbox/Skam.S02E03.720p.WEBRip.x264.mkv
+   ↓
+shows/Skam/Season 02/Skam - S02E03 - Is There Someone You're Hiding from Us.mkv
+```
+
+Copy files there over the network share (`smb://media.local/media` → `inbox`)
+or the web uploader. To not wait for the timer:
+
+```bash
+sudo systemctl start inbox-import
+journalctl -u inbox-import -n 30
+```
+
+### What it can and can't work out
+
+It decides TV vs film from the filename: anything containing `S02E03` or
+`2x03` goes to Sonarr, everything else to Radarr. Then it looks the title up
+online and adds it if it's not already known.
+
+Files it can't identify are **left in the inbox** and the reason is logged —
+nothing is ever deleted or moved somewhere random. Common causes:
+
+| Log says | Means |
+|---|---|
+| `Unknown Movie` / `Unknown Series` | the title couldn't be matched — rename the file closer to the real title |
+| `No audio tracks detected` | not a real video file |
+| `Sample` | file too short, treated as a trailer |
+
+If a film is matched to the wrong title, fix it in Radarr's web UI
+(`http://media.local:7878`) and run the import again.
+
+> **Titles come back in English.** `Der Untergang` is filed as `Downfall`,
+> because that's TMDb's default title language. If you'd rather keep original
+> titles, change it in Radarr: *Settings → UI → Movie Info Language*.
+
+### The web UIs
+
+| | Where | For |
+|---|---|---|
+| Radarr | `http://media.local:7878` | films — fix a mismatch, rename, see what you have |
+| Sonarr | `http://media.local:8989` | TV — same, plus which episodes are missing |
+| Bazarr | `http://media.local:6767` | subtitles — search, pick, auto-download |
+
+All three are set up **without indexers or download clients** — they only
+organise files you put in the inbox yourself.
+
+### Connecting Bazarr (one-time)
+
+Bazarr needs to be pointed at the other two. Get the keys:
+
+```bash
+ssh coden@media.local arr-keys
+```
+
+Then in Bazarr → **Settings → Radarr** (and **Sonarr**): enable, set host
+`127.0.0.1`, the port and API key printed above, and save.
+
+---
+
 ## Finding and managing subtitles
 
 Three mechanisms, in order of how often they act:
@@ -624,6 +694,8 @@ Usually memory pressure while building Jellyfin's web interface. Re-run the
 | Network share | `smb://media.local/media` |
 | Films on disk | `/srv/media/movies` |
 | TV on disk | `/srv/media/shows` |
+| Drop new files here | `/srv/media/inbox` |
+| Radarr / Sonarr / Bazarr | `:7878` / `:8989` / `:6767` |
 | Your passwords | `/var/lib/secrets/` (never in git) |
 
 If a name doesn't resolve from some device, try `media.lan` instead, or fall
