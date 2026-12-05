@@ -23,6 +23,9 @@ RADARR_CONFIG="${RADARR_CONFIG:-/var/lib/radarr/.config/Radarr/config.xml}"
 SONARR_CONFIG="${SONARR_CONFIG:-/var/lib/sonarr/.config/NzbDrone/config.xml}"
 
 log()  { echo "[inbox-import] $*"; }
+# For use inside functions that return a value on stdout -- a log line there
+# gets captured as the return value. journald records stderr the same way.
+logq() { echo "[inbox-import] $*" >&2; }
 warn() { echo "[inbox-import] WARNING: $*" >&2; }
 
 # Nothing to do? Say nothing and exit - this runs every few minutes.
@@ -75,7 +78,7 @@ add_movie() {
   existing="$(arr_get "$base" "/api/v3/movie" "$key" \
               | jq -r --argjson t "$tmdb" '[.[] | select(.tmdbId == $t)][0].id // empty')"
   if [ -n "$existing" ]; then
-    log "  already in library: $(printf '%s' "$found" | jq -r '.title + " (" + (.year|tostring) + ")"')"
+    logq "  already in library: $(printf '%s' "$found" | jq -r '.title + " (" + (.year|tostring) + ")"')"
     printf '%s' "$existing"
     return 0
   fi
@@ -89,7 +92,7 @@ add_movie() {
     addOptions: { searchForMovie: false }
   }')"
   created="$(arr_post "$base" "/api/v3/movie" "$key" "$body" 2>/dev/null)" || return 1
-  log "  added film: $(printf '%s' "$found" | jq -r '.title + " (" + (.year|tostring) + ")"')"
+  logq "  added film: $(printf '%s' "$found" | jq -r '.title + " (" + (.year|tostring) + ")"')"
   printf '%s' "$created" | jq -r '.id // empty'
 }
 
@@ -103,7 +106,7 @@ add_series() {
   existing="$(arr_get "$base" "/api/v3/series" "$key" \
               | jq -r --argjson t "$tvdb" '[.[] | select(.tvdbId == $t)][0].id // empty')"
   if [ -n "$existing" ]; then
-    log "  already in library: $(printf '%s' "$found" | jq -r .title)"
+    logq "  already in library: $(printf '%s' "$found" | jq -r .title)"
     printf '%s' "$existing"
     return 0
   fi
@@ -117,7 +120,7 @@ add_series() {
     addOptions: { searchForMissingEpisodes: false }
   }')"
   created="$(arr_post "$base" "/api/v3/series" "$key" "$body" 2>/dev/null)" || return 1
-  log "  added series: $(printf '%s' "$found" | jq -r .title)"
+  logq "  added series: $(printf '%s' "$found" | jq -r .title)"
   printf '%s' "$created" | jq -r '.id // empty'
 }
 
@@ -206,7 +209,8 @@ for svc in radarr sonarr; do
     if [ "$KIND" = movie ]; then
       looks_like_episode "$bn" && continue       # leave TV for Sonarr
       term="$(film_term "$bn")"
-      if newid="$(add_movie "$BASE" "$KEY" "$ROOT" "$term")" && [ -n "$newid" ]; then
+      newid="$(add_movie "$BASE" "$KEY" "$ROOT" "$term" | tail -n1 | tr -dc '0-9')"
+      if [ -n "$newid" ]; then
         added=1
         printf '%s\t%s\n' "$f" "$newid" >> "$OVERRIDES"
       fi
