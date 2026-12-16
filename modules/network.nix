@@ -1,22 +1,17 @@
 { lib, settings, ... }:
 let
   iface = if settings.interface == "" then null else settings.interface;
-  wifiIface = "wlp0s20u1";
   # A static address is only possible if we know which device to put it on.
   useStatic = !settings.useDHCP && iface != null;
 in
 {
   networking.hostName = settings.hostname;
-
-    networking.wireless = {
+  networking.wireless = {
       enable = true;
-      interfaces = [ wifiIface ];
+      interfaces = [ "wlp0s20u1" ];
       userControlled = true;
       allowAuxiliaryImperativeNetworks = true;
     };
-
-    # Wi-Fi gets its address via DHCP.
-  networking.interfaces.${wifiIface}.useDHCP = true;
 
   hardware.enableRedistributableFirmware = true;
 
@@ -29,15 +24,20 @@ in
   # worth more than always getting the *intended* one.
   networking.useDHCP = !useStatic;
 
-  networking.interfaces = lib.mkIf useStatic {
-    ${iface} = {
-      useDHCP = false;
-      ipv4.addresses = [{
-        address = settings.staticIp;
-        prefixLength = settings.prefixLength;
-      }];
+  networking.interfaces = {
+      # Existing Ethernet static IP configuration
+      ${iface} = lib.mkIf useStatic {
+        useDHCP = false;
+        ipv4.addresses = [{
+          address = settings.staticIp;
+          prefixLength = settings.prefixLength;
+        }];
+      };
+
+      # Wi-Fi obtains its address through DHCP
+      wlp0s20u1.useDHCP = true;
     };
-  };
+
   networking.defaultGateway = lib.mkIf useStatic settings.gateway;
   networking.nameservers = lib.mkIf useStatic settings.nameservers;
 
