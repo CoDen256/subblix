@@ -1,15 +1,22 @@
 { lib, settings, ... }:
 let
   iface = if settings.interface == "" then null else settings.interface;
-
+  wifiIface = "wlp0s20u1";
   # A static address is only possible if we know which device to put it on.
   useStatic = !settings.useDHCP && iface != null;
 in
 {
   networking.hostName = settings.hostname;
 
-  # NetworkManager handles Wi-Fi and DHCP.
-  networking.networkmanager.enable = true;
+    networking.wireless = {
+      enable = true;
+      interfaces = [ wifiIface ];
+      userControlled = true;
+      allowAuxiliaryImperativeNetworks = true;
+    };
+
+    # Wi-Fi gets its address via DHCP.
+  networking.interfaces.${wifiIface}.useDHCP = true;
 
   hardware.enableRedistributableFirmware = true;
 
