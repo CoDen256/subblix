@@ -8,6 +8,11 @@ in
 {
   networking.hostName = settings.hostname;
 
+  # NetworkManager handles Wi-Fi and DHCP.
+  networking.networkmanager.enable = true;
+
+  hardware.enableRedistributableFirmware = true;
+
   # FAIL-SAFE: unless a static address is fully specified, fall back to DHCP.
   #
   # Previously this was `useDHCP = settings.useDHCP`, so setting useDHCP=false
