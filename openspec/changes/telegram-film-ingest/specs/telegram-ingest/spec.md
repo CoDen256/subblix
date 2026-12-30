@@ -98,6 +98,17 @@ A `/settings` menu with buttons SHALL control the size limit, duplicate handling
 - **THEN** the existing file SHALL NOT be overwritten
 - **AND** the duplicate setting SHALL decide whether the new file is skipped or saved under a numbered name
 
+### Requirement: Activity is logged and easy to inspect
+The bot SHALL log each step of a download, every refusal and every failure to the system journal, never including credentials or the text of strangers' messages. The host SHALL provide a `telegram-bot` command to view logs and to start, stop and restart the bot, and the chat SHALL provide `/logs` and a setting for more detail.
+
+#### Scenario: Watching a download
+- **WHEN** the operator runs `telegram-bot follow` while a film is sent
+- **THEN** its queueing, progress, completion and sorting SHALL appear as they happen
+
+#### Scenario: More detail
+- **WHEN** the owner enables detailed logs in `/settings`
+- **THEN** they SHALL apply without a restart
+
 ### Requirement: Destinations are limited to folders approved in the configuration
 The bot SHALL write only to folders listed in `settings.nix`. When more than one is listed, the owner SHALL be able to pick the default in `/settings` and override it for a single video.
 

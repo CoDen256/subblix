@@ -9,6 +9,7 @@ Configuration comes from three places:
   - /settings in the chat, stored in SQLite: everyday preferences
 """
 import asyncio
+import collections
 import json
 import logging
 import os
@@ -57,13 +58,56 @@ DEFAULT_SETTINGS = {
     "duplicates": "skip",    # or "keep"
     "progress": True,
     "delete_after": False,
-    "folder": None,          # None = first folder in settings.nix
+    "detailed_logs": False,
+    "folder": None,         # None = first folder in settings.nix
 }
 SIZE_CHOICES = [0, 1, 2, 4]
 
 
 class PermanentError(Exception):
     """Trying again by itself won't help; tell the owner."""
+
+
+# --- logging -----------------------------------------------------------------
+
+class JournalFormatter(logging.Formatter):
+    """Adds the severity prefix journald understands, for `journalctl -p`."""
+    LEVELS = {logging.DEBUG: 7, logging.INFO: 6, logging.WARNING: 4, logging.ERROR: 3}
+
+    def format(self, record):
+        prefix = f"<{self.LEVELS.get(record.levelno, 3)}>"
+        # Every line needs its own, or tracebacks lose their severity.
+        return "\n".join(prefix + line for line in super().format(record).splitlines())
+
+
+class RecentLines(logging.Handler):
+    """Remembers the latest log lines for /logs in the chat."""
+
+    def __init__(self):
+        super().__init__()
+        self.lines = collections.deque(maxlen=200)
+        self.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%H:%M:%S"))
+
+    def emit(self, record):
+        self.lines.append(self.format(record))
+
+    def tail(self, count=30, limit=3500):      # a message holds 4096 characters
+        return "\n".join(list(self.lines)[-count:])[-limit:]
+
+
+recent = RecentLines()
+
+
+def setup_logging():
+    journal = logging.StreamHandler()
+    journal.setFormatter(JournalFormatter("%(message)s"))
+    logging.basicConfig(handlers=[journal, recent])
+
+
+def set_log_detail(detailed):
+    log.setLevel(logging.DEBUG if detailed else logging.INFO)
+    # Telethon's own DEBUG level is a firehose of protocol internals.
+    logging.getLogger("telethon").setLevel(logging.INFO if detailed else logging.WARNING)
 
 
 # --- filenames ---------------------------------------------------------------
@@ -213,6 +257,7 @@ class Bot:
         self.running = None           # (job id, task)
         self.received = 0             # bytes of the running download
         self.progress_task = None
+        self.strangers = set()
 
     # -- helpers --
 
@@ -275,22 +320,36 @@ class Bot:
 
     # -- incoming messages --
 
+    def is_owner(self, event):
+        """Strangers get no reply at all, so the bot looks dead to them."""
+        if event.sender_id == self.owner:
+            return True
+        # Once per account, so nobody can flood the log.
+        if event.sender_id not in self.strangers and len(self.strangers) < 1000:
+            self.strangers.add(event.sender_id)
+            log.warning("Ignoring account %s, which is not the owner", event.sender_id)
+        return False
+
     async def on_message(self, event):
-        # Strangers get no reply at all, so the bot looks dead to them.
-        if not event.is_private or event.sender_id != self.owner:
+        if not self.is_owner(event) or not event.is_private:
             return
         message = event.message
         if message.document or message.media and not message.web_preview:
             if is_video(message):
                 await self.accept(message)
             else:
+                log.info("Refused message %s: not a video", message.id)
                 await self.say("I only accept video files.", reply_to=message.id)
             return
         command = (message.raw_text or "").split(maxsplit=1)[:1]
+        known = command and command[0] in ("/settings", "/status", "/logs", "/help", "/start")
+        log.debug("Message %s: %s", message.id, command[0] if known else "text")
         if command == ["/settings"]:
             await self.say(self.settings_text(), buttons=self.settings_buttons())
         elif command == ["/status"]:
             await self.say(self.status_text())
+        elif command == ["/logs"]:
+            await self.say(recent.tail() or "Nothing has been logged yet.")
         else:
             await self.say(self.help_text())
 
@@ -305,6 +364,9 @@ class Bot:
 
         refusal = None
         spare = self.spare_bytes()
+        log.debug("Message %s: video, name=%r type=%s size=%s, will be named %r; %s available",
+                  message.id, message.file.name, message.file.mime_type, size, name,
+                  human(max(spare, 0)))
         if settings["max_gb"] and size > settings["max_gb"] * GB:
             refusal = (f"Too big: {human(size)}, and the limit is {settings['max_gb']} GB. "
                        "Change it in /settings.")
@@ -318,13 +380,16 @@ class Bot:
                 refusal = (f"Skipped, there is already a file called\n{name}\n"
                            "To keep both, change Duplicates in /settings.")
         if refusal:
+            log.info("Refused %s: %s", name, refusal.splitlines()[0])
             await self.say(refusal, reply_to=message.id)
             return
 
         job_id = self.store.add(message.id, name, size, folder)
         if job_id is None:
-            return                        # delivered twice by Telegram
-        log.info("Queued %s (%s)", name, human(size))
+            log.debug("Message %s was delivered twice, ignoring it", message.id)
+            return
+        log.info("[%s] Queued %s (%s) for %s, %d in the queue",
+                 job_id, name, human(size), folder, len(self.store.active()))
         self.unacknowledged.add(job_id)
         try:
             job = self.store.job(job_id)
@@ -339,8 +404,9 @@ class Bot:
     # -- buttons --
 
     async def on_button(self, event):
-        if event.sender_id != self.owner:
+        if not self.is_owner(event):
             return
+        log.debug("Button pressed: %r", event.data)
         action, *args = event.data.decode(errors="replace").split(":")
         answer = None
         try:
@@ -365,6 +431,7 @@ class Bot:
         if not job or job["state"] not in ("waiting", "downloading"):
             return "Nothing to cancel."
         self.store.update(job_id, state="cancelled")
+        log.info("[%s] Cancelled by the owner: %s", job_id, job["name"])
         if self.running and self.running[0] == job_id:
             self.running[1].cancel()      # the worker removes the partial file
         else:
@@ -378,6 +445,7 @@ class Bot:
         if not job or job["state"] != "failed":
             return "Nothing to retry."
         self.store.update(job_id, state="waiting", attempts=0, not_before=0)
+        log.info("[%s] Retry requested: %s", job_id, job["name"])
         job = self.store.job(job_id)
         await self.edit(job["status_msg"], self.job_text(job), self.job_buttons(job))
         self.wake.set()
@@ -391,6 +459,7 @@ class Bot:
             return "That button is out of date."
         # Read again when the download finishes, so this works mid-download.
         self.store.update(job_id, folder=self.folders[index])
+        log.info("[%s] Destination changed to %s", job_id, self.folders[index])
         job = self.store.job(job_id)
         await self.edit(job["status_msg"], self.job_text(job), self.job_buttons(job))
         return f"Will be saved to {Path(self.folders[index]).name}."
@@ -402,7 +471,8 @@ class Bot:
                 "Send it as a File, not as a Video, otherwise Telegram may compress it. "
                 "If the file has no proper name, put the film's title and year in the caption.\n\n"
                 "/status - what's downloading, and free space\n"
-                "/settings - change how I behave")
+                "/settings - change how I behave\n"
+                "/logs - what I've been doing lately")
 
     def status_text(self):
         jobs = self.store.active()
@@ -424,6 +494,8 @@ class Bot:
                            "set:progress")],
             [Button.inline("Delete my message when done: " + ("on" if s["delete_after"] else "off"),
                            "set:delete_after")],
+            [Button.inline("Detailed logs: " + ("on" if s["detailed_logs"] else "off"),
+                           "set:detailed_logs")],
         ]
         if len(self.folders) > 1:
             rows.append([Button.inline(f"Folder: {Path(self.default_folder()).name}",
@@ -437,7 +509,7 @@ class Bot:
             value = SIZE_CHOICES[(at + 1) % len(SIZE_CHOICES)]
         elif key == "duplicates":
             value = "keep" if s[key] == "skip" else "skip"
-        elif key in ("progress", "delete_after"):
+        elif key in ("progress", "delete_after", "detailed_logs"):
             value = not s[key]
         elif key == "folder":
             at = self.folders.index(self.default_folder())
@@ -445,13 +517,21 @@ class Bot:
         else:
             raise ValueError(key)
         self.store.set_setting(key, value)
+        if key == "detailed_logs":
+            set_log_detail(value)
+        log.info("Setting %s changed from %s to %s", key, s[key], value)
 
     # -- downloading --
 
     def recover(self):
         self.store.recover()
         for leftover in self.staging.glob("*.part"):
+            log.info("Removing unfinished download %s (%s)",
+                     leftover.name, human(leftover.stat().st_size))
             leftover.unlink()
+        for job in self.store.active():
+            log.info("[%s] Still in the queue: %s (%s)",
+                     job["id"], job["name"], human(job["size"]))
 
     def next_job(self):
         """The first job that may start, and how long to wait if there is none."""
@@ -478,6 +558,8 @@ class Bot:
         job_id = job["id"]
         self.received = 0
         self.store.update(job_id, state="downloading")
+        log.info("[%s] Downloading %s (%s), attempt %d",
+                 job_id, job["name"], human(job["size"]), job["attempts"] + 1)
         task = asyncio.create_task(self.process(job_id))
         self.running = (job_id, task)
         try:
@@ -489,16 +571,19 @@ class Bot:
             # An outage isn't the file's fault, so it doesn't use up a retry.
             # If Telethon gives up reconnecting, main() exits and systemd
             # restarts us with the queue intact.
-            log.warning("Connection lost while downloading %s", job["name"])
+            log.warning("[%s] Connection lost at %s of %s, will start over",
+                        job_id, human(self.received), human(job["size"]))
             self.postpone(job_id, 10)
         except errors.FloodWaitError as e:
-            log.warning("Telegram asked us to wait %s seconds", e.seconds)
+            log.warning("[%s] Telegram asked us to wait %s seconds", job_id, e.seconds)
             self.postpone(job_id, e.seconds + 1)
         except PermanentError as e:
             await self.fail(job_id, str(e))
         except Exception as e:
             attempts = job["attempts"] + 1
-            log.warning("Attempt %d at %s failed: %r", attempts, job["name"], e)
+            log.warning("[%s] Attempt %d failed at %s of %s: %r", job_id, attempts,
+                        human(self.received), human(job["size"]), e)
+            log.debug("[%s] Details", job_id, exc_info=True)
             if attempts > len(RETRY_DELAYS):
                 await self.fail(job_id, f"{type(e).__name__}: {e}")
             else:
@@ -512,12 +597,14 @@ class Bot:
     def postpone(self, job_id, seconds):
         if self.store.job(job_id)["state"] == "downloading":
             self.store.update(job_id, state="waiting", not_before=time.time() + seconds)
+            log.info("[%s] Next attempt in %s seconds", job_id, seconds)
 
     async def fail(self, job_id, reason):
         job = self.store.job(job_id)
         if job["state"] != "downloading":
             return                        # cancelled in the meantime
         self.store.update(job_id, state="failed")
+        log.error("[%s] Gave up on %s: %s", job_id, job["name"], reason)
         await self.stop_progress(job_id)
         sent = await self.say(f"Download failed\n{job['name']}\n\n{reason}", reply_to=job["msg_id"],
                               buttons=[[Button.inline("Retry", f"retry:{job_id}")]])
@@ -536,12 +623,16 @@ class Bot:
             raise PermanentError("Not enough disk space left.")
 
         part = self.part(job_id)
+        began = time.monotonic()
         with open(part, "wb") as f:
             await self.fetch(message, f, job)
             f.flush()
             await asyncio.to_thread(os.fsync, f.fileno())
         if self.received != job["size"]:
             raise OSError(f"got {self.received} bytes instead of {job['size']}")
+        took = max(time.monotonic() - began, 0.001)
+        log.info("[%s] Download complete: %s in %.0f s (%.1f MB/s), size verified",
+                 job_id, human(self.received), took, self.received / took / 1024 ** 2)
 
         # From here to the state update there is no `await`, so a Cancel press
         # can't land between the file appearing and us recording it.
@@ -553,6 +644,7 @@ class Bot:
         if target and self.trigger and folder == self.inbox:
             try:
                 Path(self.trigger).write_text(str(time.time()))
+                log.info("[%s] Asked for the inbox to be sorted", job_id)
             except OSError as e:
                 log.warning("Could not start sorting, the timer will do it: %s", e)
 
@@ -561,11 +653,11 @@ class Bot:
 
     async def report(self, job, target, settings):
         if not target:
-            log.info("Skipped %s, the name is taken", job["name"])
+            log.info("[%s] Skipped, the name is taken: %s", job["id"], job["name"])
             await self.say(f"Skipped, a file with this name appeared meanwhile\n{job['name']}",
                            reply_to=job["msg_id"])
         else:
-            log.info("Saved %s", target)
+            log.info("[%s] Saved %s", job["id"], target)
             delete = settings["delete_after"]
             sent = await self.say(f"Saved ({human(job['size'])})\n{target}",
                                   reply_to=None if delete else job["msg_id"])
@@ -578,6 +670,7 @@ class Bot:
         chunks = self.client.iter_download(message, request_size=CHUNK, file_size=job["size"])
         chunks = chunks.__aiter__()
         last = 0.0
+        logged = 0
         while True:
             try:
                 chunk = await asyncio.wait_for(chunks.__anext__(), CHUNK_TIMEOUT)
@@ -585,6 +678,11 @@ class Bot:
                 return
             f.write(chunk)
             self.received += len(chunk)
+            tenth = 10 * self.received // max(job["size"], 1)
+            if logged < tenth < 10:
+                logged = tenth
+                log.info("[%s] %d%% (%s of %s)", job["id"], 10 * tenth,
+                         human(self.received), human(job["size"]))
             if time.monotonic() - last >= PROGRESS_EVERY:
                 last = time.monotonic()
                 self.show_progress(job["id"])
@@ -622,12 +720,12 @@ def prepare_session(store, state_dir, bot_id):
 
 
 async def main():
-    logging.basicConfig(level=logging.INFO, format="[%(name)s] %(message)s")
-    logging.getLogger("telethon").setLevel(logging.WARNING)
+    setup_logging()
 
     creds = json.loads((Path(os.environ["CREDENTIALS_DIRECTORY"]) / "telegram.json").read_text())
     state_dir = Path(os.environ["STATE_DIRECTORY"])
     store = Store(state_dir / "bot.db")
+    set_log_detail(store.settings()["detailed_logs"])
     session = prepare_session(store, state_dir, creds["bot_token"].split(":")[0])
 
     client = TelegramClient(session, creds["api_id"], creds["api_hash"], catch_up=True)
@@ -640,6 +738,9 @@ async def main():
         trigger=os.environ.get("SORT_TRIGGER"),
         inbox=os.environ.get("INBOX"),
     )
+    log.info("Starting. Folders: %s. Keeping %s free, %s available. Settings: %s",
+             ", ".join(bot.folders), human(bot.min_free), human(max(bot.spare_bytes(), 0)),
+             json.dumps(store.settings()))
     bot.recover()
 
     # Before connecting, so videos sent while we were off aren't missed.
@@ -680,12 +781,14 @@ async def serve(client, bot, token):
             scope=types.BotCommandScopeDefault(), lang_code="", commands=[
                 types.BotCommand("status", "Downloads and free space"),
                 types.BotCommand("settings", "Change how I behave"),
+                types.BotCommand("logs", "Recent activity"),
                 types.BotCommand("help", "How to use me"),
             ]))
     except errors.RPCError as e:
         log.warning("Could not set the command menu: %s", type(e).__name__)
 
-    log.info("Ready")
+    me = await client.get_me()
+    log.info("Connected as @%s, ready for videos", me.username)
     worker = asyncio.create_task(bot.work())
     listener = asyncio.create_task(client.run_until_disconnected())
     try:

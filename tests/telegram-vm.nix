@@ -74,7 +74,7 @@ pkgs.testers.runNixOSTest {
     with subtest("sandbox, delivery and sorting"):
         machine.succeed(
             "mkdir -p /var/lib/secrets",
-            """echo '{"api_id": 1, "api_hash": "h", "bot_token": "1:t", "owner_id": 1}' > /var/lib/secrets/telegram.json""",
+            """echo '{"api_id": 1, "api_hash": "h", "bot_token": "1:FAKETOKEN", "owner_id": 1}' > /var/lib/secrets/telegram.json""",
             "chmod 600 /var/lib/secrets/telegram.json",
             "systemctl start probe",
         )
@@ -89,6 +89,15 @@ pkgs.testers.runNixOSTest {
         machine.succeed("systemctl start telegram-ingest")
         machine.wait_until_succeeds("[ $(systemctl show -P NRestarts telegram-ingest) -ge 1 ]", timeout=90)
         machine.fail("journalctl -u telegram-ingest | grep -E 'ImportError|PermissionError|KeyError|OperationalError|Traceback'")
+
+    with subtest("control command, as the normal user"):
+        user = "sudo -u ${settings.username} telegram-bot "
+        assert "Starting. Folders" in machine.succeed(user + "logs")
+        errors = machine.succeed(user + "errors")
+        assert "No connection" in errors and "Starting. Folders" not in errors
+        machine.succeed(user + "status", user + "help")
+        assert "Now: active" in machine.succeed(user + "restart")
+        machine.fail("journalctl -u telegram-ingest | grep FAKETOKEN")
 
     with subtest("stops cleanly"):
         machine.wait_until_succeeds("[ $(systemctl show -P ActiveState telegram-ingest) = active ]")

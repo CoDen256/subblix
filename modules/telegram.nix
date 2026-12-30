@@ -17,6 +17,12 @@ let
 
   ingest = mkPython "telegram-ingest";
   setup = mkPython "telegram-setup";
+  # `telegram-bot`: logs, status, start and stop.
+  control = pkgs.writeShellApplication {
+    name = "telegram-bot";
+    runtimeInputs = with pkgs; [ systemd coreutils ];
+    text = builtins.readFile ../scripts/telegram-bot.sh;
+  };
 in
 lib.mkIf settings.enableTelegram {
   # A Telegram bot that saves the videos you send it into the inbox.
@@ -47,7 +53,7 @@ lib.mkIf settings.enableTelegram {
     ++ map (f: "d ${f} 0775 ${settings.username} media - -")
       (lib.subtractLists [ settings.inboxDir settings.moviesDir settings.showsDir ] folders);
 
-  environment.systemPackages = [ setup ];
+  environment.systemPackages = [ setup control ];
 
   systemd.services.telegram-ingest = {
     description = "Save videos sent to the Telegram bot";

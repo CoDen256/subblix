@@ -38,9 +38,15 @@
 - [x] 5.3 Build the full system configuration
 - [x] 5.4 Document bot creation, `telegram-setup`, sending as a file, privacy and token replacement in `INSTALL.md`
 
-## 6. Checks on the real server
+## 6. Logging and control
 
-- [ ] 6.1 Run `telegram-setup` and confirm that a second account gets no response
-- [ ] 6.2 Send a film over 1 GB and confirm it reaches the Jellyfin library
-- [ ] 6.3 Restart the service mid-download and confirm recovery
-- [ ] 6.4 Send a video while the service is stopped, start it, and record whether it arrives
+- [x] 6.1 Log every step with severities, plus an optional detailed level
+- [x] 6.2 Add the `telegram-bot` host command and `/logs` in the chat
+- [x] 6.3 Test and document both
+
+## 7. Checks on the real server
+
+- [ ] 7.1 Run `telegram-setup` and confirm that a second account gets no response
+- [ ] 7.2 Send a film over 1 GB and confirm it reaches the Jellyfin library
+- [ ] 7.3 Restart the service mid-download and confirm recovery
+- [ ] 7.4 Send a video while the service is stopped, start it, and record whether it arrives

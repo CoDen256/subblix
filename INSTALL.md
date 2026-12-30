@@ -595,6 +595,7 @@ everyone else.
 |---|---|
 | `/settings` | size limit, duplicates, progress, delete your message when done |
 | `/status` | current downloads and free space |
+| `/logs` | the last 30 log lines |
 
 Which folders the bot may use, and how much disk space it must leave free, are
 in `settings.nix`. Set `enableTelegram = false` to remove it.
@@ -602,11 +603,23 @@ in `settings.nix`. Set `enableTelegram = false` to remove it.
 > Films pass through Telegram's servers, and bot chats are not end-to-end
 > encrypted. For anything private, use the network share.
 
-### If something is wrong
+### Logs and control
+
+On the server:
 
 ```bash
-journalctl -u telegram-ingest -n 30
+telegram-bot              # is it running, and what happened last
+telegram-bot follow       # watch live; Ctrl+C to leave
+telegram-bot errors       # only the bot's warnings and errors
+telegram-bot logs 200     # the last 200 lines
+telegram-bot restart      # also: start, stop
 ```
+
+The logs show each film from message to inbox, followed by what the sorter did
+with it. For more, turn on *Detailed logs* in `/settings`; it applies at once.
+
+`stop` lasts until the next reboot or update. To switch the bot off for good,
+set `enableTelegram = false` in `settings.nix`.
 
 If the token leaks, send `/revoke` to @BotFather and run `telegram-setup` again
 with the new one. Your `/settings` choices are kept.

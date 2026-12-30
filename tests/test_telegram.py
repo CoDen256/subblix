@@ -172,6 +172,31 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertIn(str(self.inbox / "Film.2004.mkv"), self.client.sent[-1].text)
         self.assertNotIn(1, self.client.deleted)
 
+    async def test_log_tells_the_whole_story(self):
+        self.start()
+        with self.assertLogs(bot.log, "INFO") as logs:
+            await self.send(video())
+            await self.finish()
+        text = "\n".join(logs.output)
+        for step in ("Queued Film.2004.mkv", "Downloading", "50%", "size verified", "Saved"):
+            self.assertIn(step, text)
+
+    async def test_logs_command_and_detail_setting(self):
+        self.addCleanup(bot.set_log_detail, False)
+        bot.recent.lines.extend(["x" * 200] * 100 + ["newest"])
+        await self.send(video(document=None, media=None, text="/logs"))
+        self.assertTrue(self.client.sent[-1].text.endswith("newest"))
+        self.assertLess(len(self.client.sent[-1].text), 4096)
+        await self.press("set:detailed_logs")
+        self.assertEqual(bot.log.level, bot.logging.DEBUG)
+
+    async def test_strangers_cannot_flood_the_log(self):
+        with self.assertLogs(bot.log, "WARNING") as logs:
+            for i in range(5):
+                await self.send(video(i, text="private words"), sender=666)
+        self.assertEqual(len(logs.output), 1)
+        self.assertNotIn("private", logs.output[0])
+
     async def test_strangers_are_ignored(self):
         await self.send(video(), sender=666)
         await self.send(video(), private=False)
