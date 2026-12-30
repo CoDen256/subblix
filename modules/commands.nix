@@ -34,7 +34,7 @@ let
   status = mkCmd "media-status" ''
     echo "=== services ==="
     systemctl --no-pager --plain list-units \
-      'jellyfin*' 'subtitle-*' 'library-refresh*' 'samba*' 'filebrowser*' \
+      'jellyfin*' 'subtitle-*' 'library-refresh*' 'samba*' 'filebrowser*' 'telegram-*' \
       --type=service --all 2>/dev/null || true
     echo
     echo "=== timers ==="

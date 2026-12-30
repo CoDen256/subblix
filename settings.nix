@@ -78,6 +78,16 @@
   # How often to check the inbox for new files.
   inboxScanInterval = "*:0/5";
 
+  # --- Telegram bot ----------------------------------------------------------
+  # Send a film to your own bot and it lands in the inbox. Does nothing until
+  # you run `telegram-setup` on the server; see INSTALL.md.
+  enableTelegram = true;
+  # Folders the bot may save to; the first is the default. With more than one,
+  # you choose between them in the chat. All must be inside mediaRoot.
+  telegramFolders = [ "/srv/media/inbox" ];
+  # Refuse films that would leave less than this much free disk space.
+  telegramMinFreeGB = 20;
+
   # --- Ports -----------------------------------------------------------------
   jellyfinPort = 8096;
   fileBrowserPort = 8080;

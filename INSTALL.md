@@ -562,6 +562,57 @@ and pick your profile. This is in Bazarr, not in Radarr or Sonarr.
 
 ---
 
+## Sending films over Telegram
+
+Send a film to your own Telegram bot, from anywhere, and it lands in the inbox
+and gets sorted like any other file. Up to 2 GB per film with a normal account.
+
+### Set it up once
+
+1. **API ID and hash:** open <https://my.telegram.org>, log in, choose
+   *API development tools* and create an app. Any name will do.
+2. **Bot token:** in Telegram, message **@BotFather**, send `/newbot` and
+   follow the steps.
+3. **On the server:**
+
+```bash
+ssh -t coden@media.local telegram-setup
+```
+
+It asks for those three values, checks them with Telegram, and shows a link.
+Open the link and press *Start*: that makes you the owner. The bot ignores
+everyone else.
+
+### Use it
+
+- **Send the film as a File, not as a Video.** Telegram may compress videos.
+- The original filename is kept. If it has none, the caption is used instead,
+  so write something like `Der Untergang 2004`.
+- "Saved" means the file is in the inbox. If it doesn't show up in Jellyfin,
+  see [what the inbox can't work out](#what-it-can-and-cant-work-out).
+
+| Command | What it does |
+|---|---|
+| `/settings` | size limit, duplicates, progress, delete your message when done |
+| `/status` | current downloads and free space |
+
+Which folders the bot may use, and how much disk space it must leave free, are
+in `settings.nix`. Set `enableTelegram = false` to remove it.
+
+> Films pass through Telegram's servers, and bot chats are not end-to-end
+> encrypted. For anything private, use the network share.
+
+### If something is wrong
+
+```bash
+journalctl -u telegram-ingest -n 30
+```
+
+If the token leaks, send `/revoke` to @BotFather and run `telegram-setup` again
+with the new one. Your `/settings` choices are kept.
+
+---
+
 ## Finding and managing subtitles
 
 Three mechanisms, in order of how often they act:

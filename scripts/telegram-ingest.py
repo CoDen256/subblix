@@ -1,0 +1,704 @@
+"""Telegram bot that saves the videos its owner sends into the media inbox.
+
+Speaks MTProto (via Telethon) rather than the HTTP Bot API, because the latter
+refuses to give bots anything over 20 MB.
+
+Configuration comes from three places:
+  - environment variables, set by modules/telegram.nix: what the bot may touch
+  - telegram.json, written by `telegram-setup`: credentials and the owner
+  - /settings in the chat, stored in SQLite: everyday preferences
+"""
+import asyncio
+import json
+import logging
+import os
+import re
+import shutil
+import signal
+import sqlite3
+import sys
+import time
+from pathlib import Path
+
+from telethon import Button, TelegramClient, errors, events, functions, types
+
+log = logging.getLogger("telegram-ingest")
+
+GB = 1024 ** 3
+CHUNK = 512 * 1024          # the most Telegram hands out per request
+CHUNK_TIMEOUT = 180         # longer than the rate-limit waits Telethon sleeps
+PROGRESS_EVERY = 5          # seconds between edits of the progress message
+RETRY_DELAYS = [10, 30, 120, 600]
+EXIT_BAD_CREDENTIALS = 78   # systemd is told not to restart on this one
+
+VIDEO_EXTENSIONS = {
+    ".mkv", ".mp4", ".avi", ".m4v", ".webm", ".mov", ".ts", ".m2ts", ".mts",
+    ".wmv", ".mpg", ".mpeg", ".flv", ".vob", ".ogv", ".3gp", ".divx",
+}
+MIME_EXTENSIONS = {
+    "video/mp4": ".mp4",
+    "video/x-matroska": ".mkv",
+    "video/matroska": ".mkv",
+    "video/x-msvideo": ".avi",
+    "video/avi": ".avi",
+    "video/webm": ".webm",
+    "video/quicktime": ".mov",
+    "video/x-m4v": ".m4v",
+    "video/mp2t": ".ts",
+    "video/mpeg": ".mpg",
+    "video/x-ms-wmv": ".wmv",
+    "video/x-flv": ".flv",
+    "video/3gpp": ".3gp",
+    "video/ogg": ".ogv",
+}
+
+DEFAULT_SETTINGS = {
+    "max_gb": 0,             # 0 = no limit
+    "duplicates": "skip",    # or "keep"
+    "progress": True,
+    "delete_after": False,
+    "folder": None,          # None = first folder in settings.nix
+}
+SIZE_CHOICES = [0, 1, 2, 4]
+
+
+class PermanentError(Exception):
+    """Trying again by itself won't help; tell the owner."""
+
+
+# --- filenames ---------------------------------------------------------------
+
+def is_video(message):
+    if not message.document or message.sticker or message.gif:
+        return False
+    if message.video:
+        return True
+    mime = (message.file.mime_type or "").lower()
+    ext = os.path.splitext(message.file.name or "")[1].lower()
+    return mime.startswith("video/") or ext in VIDEO_EXTENSIONS
+
+
+def clean_name(raw):
+    """Make a name safe as a single path component, changing nothing else."""
+    name = re.sub(r"[/\\\x00-\x1f\x7f]", "_", raw or "")
+    # A leading dot would hide the file from the inbox sorter.
+    return name.strip().lstrip(".").strip()
+
+
+def choose_name(name, caption, mime, date, msg_id):
+    base = clean_name(name)
+    if not base:
+        lines = (caption or "").strip().splitlines()
+        base = clean_name(lines[0]) if lines else ""
+    if not base:
+        base = f"video_{date:%Y-%m-%d}_{msg_id}"
+
+    stem, ext = os.path.splitext(base)
+    if ext.lower() not in VIDEO_EXTENSIONS:
+        # "Der Untergang 2004" or "Some.Film.2004": not a real extension.
+        stem, ext = base, MIME_EXTENSIONS.get((mime or "").lower(), ".mp4")
+    # Filesystems allow 255 bytes; leave room for a " (12)" suffix.
+    room = 240 - len(ext.encode())
+    stem = stem.encode()[:room].decode(errors="ignore")
+    return stem + ext
+
+
+def deliver(part, folder, name, keep_both):
+    """Move a finished download into place. Never overwrites.
+
+    os.link fails if the target exists, which a rename would silently replace.
+    Returns the final path, or None if the name was taken and we should skip.
+    """
+    stem, ext = os.path.splitext(name)
+    n = 1
+    while True:
+        target = Path(folder) / (name if n == 1 else f"{stem} ({n}){ext}")
+        try:
+            os.link(part, target)
+        except FileExistsError:
+            if not keep_both:
+                return None
+            n += 1
+            continue
+        os.unlink(part)
+        return target
+
+
+def human(size):
+    return f"{size / GB:.1f} GB" if size >= GB else f"{size / 1024 ** 2:.0f} MB"
+
+
+# --- persistent state --------------------------------------------------------
+
+class Store:
+    """The queue and the chat settings."""
+
+    def __init__(self, path):
+        self.db = sqlite3.connect(path, isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                msg_id INTEGER UNIQUE NOT NULL,
+                name TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                folder TEXT NOT NULL,
+                -- waiting, downloading, done, failed, cancelled
+                state TEXT NOT NULL DEFAULT 'waiting',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                not_before REAL NOT NULL DEFAULT 0,
+                status_msg INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
+        """)
+
+    def get(self, key, default=None):
+        row = self.db.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+        return json.loads(row["value"]) if row else default
+
+    def set(self, key, value):
+        self.db.execute("REPLACE INTO kv VALUES (?, ?)", (key, json.dumps(value)))
+
+    def settings(self):
+        return {k: self.get(f"setting:{k}", v) for k, v in DEFAULT_SETTINGS.items()}
+
+    def set_setting(self, key, value):
+        self.set(f"setting:{key}", value)
+
+    def add(self, msg_id, name, size, folder):
+        """Returns the new job id, or None if this message is already known."""
+        cur = self.db.execute(
+            "INSERT OR IGNORE INTO jobs (msg_id, name, size, folder) VALUES (?,?,?,?)",
+            (msg_id, name, size, folder))
+        return cur.lastrowid if cur.rowcount else None
+
+    def job(self, job_id):
+        return self.db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+
+    def update(self, job_id, **fields):
+        sets = ", ".join(f"{k}=?" for k in fields)
+        self.db.execute(f"UPDATE jobs SET {sets} WHERE id=?", (*fields.values(), job_id))
+
+    def active(self):
+        return self.db.execute(
+            "SELECT * FROM jobs WHERE state IN ('waiting','downloading') ORDER BY id").fetchall()
+
+    def recover(self):
+        """After a restart nothing is really downloading any more."""
+        self.db.execute(
+            "UPDATE jobs SET state='waiting', not_before=0 WHERE state IN ('waiting','downloading')")
+        # Old rows only serve to recognise a message delivered twice.
+        self.db.execute(
+            "DELETE FROM jobs WHERE state IN ('done','cancelled') "
+            "AND id < (SELECT MAX(id) FROM jobs) - 500")
+
+    def forget_jobs(self):
+        self.db.execute("DELETE FROM jobs")
+
+
+# --- the bot -----------------------------------------------------------------
+
+class Bot:
+    def __init__(self, client, store, owner, folders, staging, min_free, trigger=None, inbox=None):
+        self.client = client
+        self.store = store
+        self.owner = owner
+        self.folders = folders
+        self.staging = Path(staging)
+        self.min_free = min_free
+        self.trigger = trigger
+        self.inbox = inbox
+        self.wake = asyncio.Event()
+        self.unacknowledged = set()   # jobs whose first reply isn't sent yet
+        self.running = None           # (job id, task)
+        self.received = 0             # bytes of the running download
+        self.progress_task = None
+
+    # -- helpers --
+
+    def part(self, job_id):
+        return self.staging / f"{job_id}.part"
+
+    def default_folder(self):
+        chosen = self.store.settings()["folder"]
+        return chosen if chosen in self.folders else self.folders[0]
+
+    def spare_bytes(self, ignore_queue=False):
+        """Free space beyond the reserve and beyond what is already promised."""
+        spare = shutil.disk_usage(self.staging).free - self.min_free
+        if not ignore_queue:
+            spare -= sum(j["size"] for j in self.store.active())
+            if self.running:
+                spare += self.received       # already on disk, so counted twice
+        return spare
+
+    async def say(self, text, **kwargs):
+        """Send a message. A chat problem must never lose a download."""
+        try:
+            return await self.client.send_message(self.owner, text, **kwargs)
+        except (errors.RPCError, ConnectionError) as e:
+            log.warning("Could not send a message: %s", type(e).__name__)
+
+    async def edit(self, msg_id, text, buttons=None):
+        if not msg_id:
+            return
+        try:
+            await self.client.edit_message(self.owner, msg_id, text, buttons=buttons)
+        except errors.MessageNotModifiedError:
+            pass
+        except (errors.RPCError, ConnectionError) as e:
+            log.warning("Could not edit a message: %s", type(e).__name__)
+
+    async def remove(self, msg_id):
+        try:
+            await self.client.delete_messages(self.owner, [msg_id])
+            return True
+        except (errors.RPCError, ConnectionError) as e:
+            log.warning("Could not delete a message: %s", type(e).__name__)
+            return False
+
+    def job_buttons(self, job):
+        rows = []
+        if len(self.folders) > 1:
+            for i, folder in enumerate(self.folders):
+                mark = "● " if folder == job["folder"] else ""
+                rows.append([Button.inline(mark + Path(folder).name, f"to:{job['id']}:{i}")])
+        rows.append([Button.inline("Cancel", f"cancel:{job['id']}")])
+        return rows
+
+    def job_text(self, job):
+        if job["state"] == "downloading":
+            pct = 100 * self.received // max(job["size"], 1)
+            return (f"Downloading {pct}% ({human(self.received)} of {human(job['size'])})\n"
+                    f"{job['name']}")
+        return f"Queued ({human(job['size'])})\n{job['name']}"
+
+    # -- incoming messages --
+
+    async def on_message(self, event):
+        # Strangers get no reply at all, so the bot looks dead to them.
+        if not event.is_private or event.sender_id != self.owner:
+            return
+        message = event.message
+        if message.document or message.media and not message.web_preview:
+            if is_video(message):
+                await self.accept(message)
+            else:
+                await self.say("I only accept video files.", reply_to=message.id)
+            return
+        command = (message.raw_text or "").split(maxsplit=1)[:1]
+        if command == ["/settings"]:
+            await self.say(self.settings_text(), buttons=self.settings_buttons())
+        elif command == ["/status"]:
+            await self.say(self.status_text())
+        else:
+            await self.say(self.help_text())
+
+    async def accept(self, message):
+        # No `await` before the job is stored: two videos arriving together
+        # must not both claim the same free space.
+        size = message.file.size
+        name = choose_name(message.file.name, message.raw_text, message.file.mime_type,
+                           message.date, message.id)
+        settings = self.store.settings()
+        folder = self.default_folder()
+
+        refusal = None
+        spare = self.spare_bytes()
+        if settings["max_gb"] and size > settings["max_gb"] * GB:
+            refusal = (f"Too big: {human(size)}, and the limit is {settings['max_gb']} GB. "
+                       "Change it in /settings.")
+        elif size > spare:
+            refusal = (f"Not enough disk space: this needs {human(size)}, "
+                       f"{human(max(spare, 0))} is available.")
+        elif settings["duplicates"] == "skip":
+            queued = any(j["name"] == name and j["folder"] == folder
+                         and j["msg_id"] != message.id for j in self.store.active())
+            if queued or os.path.lexists(Path(folder) / name):
+                refusal = (f"Skipped, there is already a file called\n{name}\n"
+                           "To keep both, change Duplicates in /settings.")
+        if refusal:
+            await self.say(refusal, reply_to=message.id)
+            return
+
+        job_id = self.store.add(message.id, name, size, folder)
+        if job_id is None:
+            return                        # delivered twice by Telegram
+        log.info("Queued %s (%s)", name, human(size))
+        self.unacknowledged.add(job_id)
+        try:
+            job = self.store.job(job_id)
+            sent = await self.say(self.job_text(job), buttons=self.job_buttons(job),
+                                  reply_to=message.id)
+            if sent:
+                self.store.update(job_id, status_msg=sent.id)
+        finally:
+            self.unacknowledged.discard(job_id)
+            self.wake.set()
+
+    # -- buttons --
+
+    async def on_button(self, event):
+        if event.sender_id != self.owner:
+            return
+        action, *args = event.data.decode(errors="replace").split(":")
+        answer = None
+        try:
+            if action == "set":
+                self.change_setting(*args)
+                await self.edit(event.message_id, self.settings_text(), self.settings_buttons())
+            elif action == "cancel":
+                answer = await self.cancel(int(args[0]))
+            elif action == "retry":
+                answer = await self.retry(int(args[0]))
+            elif action == "to":
+                answer = await self.redirect(int(args[0]), int(args[1]))
+        except (ValueError, IndexError, TypeError):
+            answer = "That button is out of date."
+        try:
+            await event.answer(answer)
+        except (errors.RPCError, ConnectionError):
+            pass                          # only stops the button's spinner
+
+    async def cancel(self, job_id):
+        job = self.store.job(job_id)
+        if not job or job["state"] not in ("waiting", "downloading"):
+            return "Nothing to cancel."
+        self.store.update(job_id, state="cancelled")
+        if self.running and self.running[0] == job_id:
+            self.running[1].cancel()      # the worker removes the partial file
+        else:
+            self.part(job_id).unlink(missing_ok=True)
+        await self.stop_progress(job_id)
+        await self.edit(job["status_msg"], f"Cancelled\n{job['name']}")
+        return "Cancelled."
+
+    async def retry(self, job_id):
+        job = self.store.job(job_id)
+        if not job or job["state"] != "failed":
+            return "Nothing to retry."
+        self.store.update(job_id, state="waiting", attempts=0, not_before=0)
+        job = self.store.job(job_id)
+        await self.edit(job["status_msg"], self.job_text(job), self.job_buttons(job))
+        self.wake.set()
+        return "Trying again."
+
+    async def redirect(self, job_id, index):
+        job = self.store.job(job_id)
+        if not job or job["state"] not in ("waiting", "downloading"):
+            return "Too late to change the folder."
+        if not 0 <= index < len(self.folders):
+            return "That button is out of date."
+        # Read again when the download finishes, so this works mid-download.
+        self.store.update(job_id, folder=self.folders[index])
+        job = self.store.job(job_id)
+        await self.edit(job["status_msg"], self.job_text(job), self.job_buttons(job))
+        return f"Will be saved to {Path(self.folders[index]).name}."
+
+    # -- texts and settings --
+
+    def help_text(self):
+        return ("Send me a video and I'll save it to the server.\n\n"
+                "Send it as a File, not as a Video, otherwise Telegram may compress it. "
+                "If the file has no proper name, put the film's title and year in the caption.\n\n"
+                "/status - what's downloading, and free space\n"
+                "/settings - change how I behave")
+
+    def status_text(self):
+        jobs = self.store.active()
+        lines = [self.job_text(j) for j in jobs] or ["Nothing is downloading."]
+        lines.append(f"Space available for new films: {human(max(self.spare_bytes(), 0))}")
+        return "\n\n".join(lines)
+
+    def settings_text(self):
+        return f"Settings\n\nSaving to: {self.default_folder()}\nTap a button to change it."
+
+    def settings_buttons(self):
+        s = self.store.settings()
+        rows = [
+            [Button.inline(f"Size limit: {s['max_gb']} GB" if s["max_gb"] else "Size limit: none",
+                           "set:max_gb")],
+            [Button.inline("Duplicates: " + ("keep both" if s["duplicates"] == "keep" else "skip"),
+                           "set:duplicates")],
+            [Button.inline("Show progress: " + ("on" if s["progress"] else "off"),
+                           "set:progress")],
+            [Button.inline("Delete my message when done: " + ("on" if s["delete_after"] else "off"),
+                           "set:delete_after")],
+        ]
+        if len(self.folders) > 1:
+            rows.append([Button.inline(f"Folder: {Path(self.default_folder()).name}",
+                                       "set:folder")])
+        return rows
+
+    def change_setting(self, key):
+        s = self.store.settings()
+        if key == "max_gb":
+            at = SIZE_CHOICES.index(s[key]) if s[key] in SIZE_CHOICES else -1
+            value = SIZE_CHOICES[(at + 1) % len(SIZE_CHOICES)]
+        elif key == "duplicates":
+            value = "keep" if s[key] == "skip" else "skip"
+        elif key in ("progress", "delete_after"):
+            value = not s[key]
+        elif key == "folder":
+            at = self.folders.index(self.default_folder())
+            value = self.folders[(at + 1) % len(self.folders)]
+        else:
+            raise ValueError(key)
+        self.store.set_setting(key, value)
+
+    # -- downloading --
+
+    def recover(self):
+        self.store.recover()
+        for leftover in self.staging.glob("*.part"):
+            leftover.unlink()
+
+    def next_job(self):
+        """The first job that may start, and how long to wait if there is none."""
+        jobs = [j for j in self.store.active() if j["id"] not in self.unacknowledged]
+        now = time.time()
+        for job in jobs:
+            if job["not_before"] <= now:
+                return job, None
+        return None, min((j["not_before"] - now for j in jobs), default=None)
+
+    async def work(self):
+        while True:
+            self.wake.clear()
+            job, delay = self.next_job()
+            if job is None:
+                try:
+                    await asyncio.wait_for(self.wake.wait(), delay)
+                except TimeoutError:
+                    pass
+                continue
+            await self.run(job)
+
+    async def run(self, job):
+        job_id = job["id"]
+        self.received = 0
+        self.store.update(job_id, state="downloading")
+        task = asyncio.create_task(self.process(job_id))
+        self.running = (job_id, task)
+        try:
+            await task
+        except asyncio.CancelledError:
+            if self.store.job(job_id)["state"] != "cancelled":
+                raise                     # the whole service is stopping
+        except ConnectionError:
+            # An outage isn't the file's fault, so it doesn't use up a retry.
+            # If Telethon gives up reconnecting, main() exits and systemd
+            # restarts us with the queue intact.
+            log.warning("Connection lost while downloading %s", job["name"])
+            self.postpone(job_id, 10)
+        except errors.FloodWaitError as e:
+            log.warning("Telegram asked us to wait %s seconds", e.seconds)
+            self.postpone(job_id, e.seconds + 1)
+        except PermanentError as e:
+            await self.fail(job_id, str(e))
+        except Exception as e:
+            attempts = job["attempts"] + 1
+            log.warning("Attempt %d at %s failed: %r", attempts, job["name"], e)
+            if attempts > len(RETRY_DELAYS):
+                await self.fail(job_id, f"{type(e).__name__}: {e}")
+            else:
+                self.store.update(job_id, attempts=attempts)
+                self.postpone(job_id, RETRY_DELAYS[attempts - 1])
+        finally:
+            self.running = None
+            self.received = 0
+            self.part(job_id).unlink(missing_ok=True)
+
+    def postpone(self, job_id, seconds):
+        if self.store.job(job_id)["state"] == "downloading":
+            self.store.update(job_id, state="waiting", not_before=time.time() + seconds)
+
+    async def fail(self, job_id, reason):
+        job = self.store.job(job_id)
+        if job["state"] != "downloading":
+            return                        # cancelled in the meantime
+        self.store.update(job_id, state="failed")
+        await self.stop_progress(job_id)
+        sent = await self.say(f"Download failed\n{job['name']}\n\n{reason}", reply_to=job["msg_id"],
+                              buttons=[[Button.inline("Retry", f"retry:{job_id}")]])
+        if sent:
+            if job["status_msg"]:
+                await self.remove(job["status_msg"])
+            self.store.update(job_id, status_msg=sent.id)
+
+    async def process(self, job_id):
+        job = self.store.job(job_id)
+        # Ask for the message again: the download link inside it expires.
+        message = await self.client.get_messages(self.owner, ids=job["msg_id"])
+        if not message or not message.document:
+            raise PermanentError("The video is no longer in the chat. Please send it again.")
+        if job["size"] > self.spare_bytes(ignore_queue=True):
+            raise PermanentError("Not enough disk space left.")
+
+        part = self.part(job_id)
+        with open(part, "wb") as f:
+            await self.fetch(message, f, job)
+            f.flush()
+            await asyncio.to_thread(os.fsync, f.fileno())
+        if self.received != job["size"]:
+            raise OSError(f"got {self.received} bytes instead of {job['size']}")
+
+        # From here to the state update there is no `await`, so a Cancel press
+        # can't land between the file appearing and us recording it.
+        job = self.store.job(job_id)
+        folder = job["folder"] if job["folder"] in self.folders else self.folders[0]
+        settings = self.store.settings()
+        target = deliver(part, folder, job["name"], settings["duplicates"] == "keep")
+        self.store.update(job_id, state="done")
+        if target and self.trigger and folder == self.inbox:
+            try:
+                Path(self.trigger).write_text(str(time.time()))
+            except OSError as e:
+                log.warning("Could not start sorting, the timer will do it: %s", e)
+
+        await self.stop_progress(job_id)
+        await self.report(job, target, settings)
+
+    async def report(self, job, target, settings):
+        if not target:
+            log.info("Skipped %s, the name is taken", job["name"])
+            await self.say(f"Skipped, a file with this name appeared meanwhile\n{job['name']}",
+                           reply_to=job["msg_id"])
+        else:
+            log.info("Saved %s", target)
+            delete = settings["delete_after"]
+            sent = await self.say(f"Saved ({human(job['size'])})\n{target}",
+                                  reply_to=None if delete else job["msg_id"])
+            if delete and sent and not await self.remove(job["msg_id"]):
+                await self.say("I couldn't delete your message.", reply_to=job["msg_id"])
+        if job["status_msg"]:
+            await self.remove(job["status_msg"])
+
+    async def fetch(self, message, f, job):
+        chunks = self.client.iter_download(message, request_size=CHUNK, file_size=job["size"])
+        chunks = chunks.__aiter__()
+        last = 0.0
+        while True:
+            try:
+                chunk = await asyncio.wait_for(chunks.__anext__(), CHUNK_TIMEOUT)
+            except StopAsyncIteration:
+                return
+            f.write(chunk)
+            self.received += len(chunk)
+            if time.monotonic() - last >= PROGRESS_EVERY:
+                last = time.monotonic()
+                self.show_progress(job["id"])
+
+    def show_progress(self, job_id):
+        # In the background: a rate-limited edit must not stall the download.
+        if not self.store.settings()["progress"]:
+            return
+        if self.progress_task and not self.progress_task.done():
+            return
+        job = self.store.job(job_id)
+        self.progress_task = asyncio.create_task(
+            self.edit(job["status_msg"], self.job_text(job), self.job_buttons(job)))
+
+    async def stop_progress(self, job_id):
+        """Make sure a late progress edit can't overwrite the final message."""
+        if self.running and self.running[0] != job_id:
+            return
+        if self.progress_task:
+            self.progress_task.cancel()
+            await asyncio.wait([self.progress_task])
+            self.progress_task = None
+
+
+# --- startup -----------------------------------------------------------------
+
+def prepare_session(store, state_dir, bot_id):
+    """Message ids belong to one bot, so a different bot starts afresh."""
+    if store.get("bot_id") != bot_id:
+        for f in state_dir.glob("bot.session*"):
+            f.unlink()
+        store.forget_jobs()
+        store.set("bot_id", bot_id)
+    return str(state_dir / "bot.session")
+
+
+async def main():
+    logging.basicConfig(level=logging.INFO, format="[%(name)s] %(message)s")
+    logging.getLogger("telethon").setLevel(logging.WARNING)
+
+    creds = json.loads((Path(os.environ["CREDENTIALS_DIRECTORY"]) / "telegram.json").read_text())
+    state_dir = Path(os.environ["STATE_DIRECTORY"])
+    store = Store(state_dir / "bot.db")
+    session = prepare_session(store, state_dir, creds["bot_token"].split(":")[0])
+
+    client = TelegramClient(session, creds["api_id"], creds["api_hash"], catch_up=True)
+    client.parse_mode = None              # or My_Film_2004 loses its underscores
+    bot = Bot(
+        client, store, creds["owner_id"],
+        folders=json.loads(os.environ["FOLDERS"]),
+        staging=os.environ["STAGING_DIR"],
+        min_free=int(os.environ["MIN_FREE_GB"]) * GB,
+        trigger=os.environ.get("SORT_TRIGGER"),
+        inbox=os.environ.get("INBOX"),
+    )
+    bot.recover()
+
+    # Before connecting, so videos sent while we were off aren't missed.
+    client.add_event_handler(bot.on_message, events.NewMessage(incoming=True))
+    client.add_event_handler(bot.on_button, events.CallbackQuery())
+
+    # Disconnecting properly saves our place in the message stream, which is
+    # what lets us catch up on videos sent while the service is stopped.
+    loop = asyncio.get_running_loop()
+    loop.add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
+    try:
+        return await serve(client, bot, creds["bot_token"])
+    except asyncio.CancelledError:
+        log.info("Stopping")
+        return 0
+    finally:
+        await client.disconnect()
+
+
+async def serve(client, bot, token):
+    try:
+        await client.start(bot_token=token)
+    except (errors.AccessTokenInvalidError, errors.AccessTokenExpiredError,
+            errors.ApiIdInvalidError) as e:
+        log.error("Telegram rejected the credentials (%s). Run telegram-setup again.",
+                  type(e).__name__)
+        return EXIT_BAD_CREDENTIALS
+    except errors.FloodWaitError as e:
+        log.error("Telegram wants us to wait %s seconds before logging in", e.seconds)
+        await asyncio.sleep(e.seconds)
+        return 1
+    except ConnectionError as e:
+        log.error("No connection: %s", e)
+        return 1
+
+    try:
+        await client(functions.bots.SetBotCommandsRequest(
+            scope=types.BotCommandScopeDefault(), lang_code="", commands=[
+                types.BotCommand("status", "Downloads and free space"),
+                types.BotCommand("settings", "Change how I behave"),
+                types.BotCommand("help", "How to use me"),
+            ]))
+    except errors.RPCError as e:
+        log.warning("Could not set the command menu: %s", type(e).__name__)
+
+    log.info("Ready")
+    worker = asyncio.create_task(bot.work())
+    listener = asyncio.create_task(client.run_until_disconnected())
+    try:
+        done, _ = await asyncio.wait({worker, listener}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        worker.cancel()
+        listener.cancel()
+        await asyncio.gather(worker, listener, return_exceptions=True)
+    for task in done:
+        task.result()                     # raises if it crashed
+    log.error("Disconnected from Telegram")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))

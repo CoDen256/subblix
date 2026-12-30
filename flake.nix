@@ -37,6 +37,7 @@
           ./modules/jellyfin-provision.nix
           ./modules/subtitles.nix
           ./modules/ingest.nix
+          ./modules/telegram.nix
           { nixpkgs.overlays = [ (import ./overlays/jellyfin-web.nix) ]; }
         ];
       };
@@ -48,5 +49,16 @@
           inherit system;
           overlays = [ (import ./overlays/jellyfin-web.nix) ];
         }).jellyfin-web;
+
+      # nix flake check
+      checks.${system} =
+        let pkgs = nixpkgs.legacyPackages.${system}; in {
+          telegram-unit = pkgs.runCommand "telegram-unit"
+            {
+              nativeBuildInputs = [ (pkgs.python3.withPackages (p: [ p.telethon p.cryptg ])) ];
+              SCRIPTS = ./scripts;
+            } "python ${./tests/test_telegram.py} && touch $out";
+          telegram-vm = import ./tests/telegram-vm.nix { inherit pkgs settings; };
+        };
     };
 }
