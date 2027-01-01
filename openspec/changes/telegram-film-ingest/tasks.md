@@ -43,6 +43,7 @@
 - [x] 6.1 Log every step with severities, plus an optional detailed level
 - [x] 6.2 Add the `telegram-bot` host command and `/logs` in the chat
 - [x] 6.3 Test and document both
+- [x] 6.4 Show live progress in one pinned message
 
 ## 7. Checks on the real server
 

@@ -39,7 +39,7 @@ The final step must not overwrite an existing file, even if one appears at the l
 |---|---|
 | `enableTelegram` | size limit (default: none) |
 | `telegramFolders` (default: the inbox) | duplicates: skip (default) or keep both |
-| `telegramMinFreeGB` (default: 20) | progress messages (default: on) |
+| `telegramMinFreeGB` (default: 20) | pinned live progress (default: on) |
 | | delete message after success (default: off) |
 | | default folder, if several are listed |
 

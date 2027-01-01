@@ -42,17 +42,23 @@ def video(msg_id=1, name="Film.2004.mkv", data=b"x" * 1000, mime="video/x-matros
 class FakeClient:
     def __init__(self):
         self.messages = {}
-        self.sent, self.edits, self.deleted = [], [], []
+        self.sent, self.edits, self.deleted, self.pinned = [], [], [], []
         self.chunk = 100
         self.fail = []            # exceptions to raise, one per download
         self.gate = None          # when set, downloads pause after one chunk
         self.started = asyncio.Event()
 
-    async def send_message(self, to, text, buttons=None, reply_to=None):
+    async def send_message(self, to, text, buttons=None, reply_to=None, silent=None):
         self.sent.append(NS(id=1000 + len(self.sent), to=to, text=text, buttons=buttons))
         return self.sent[-1]
 
+    async def pin_message(self, to, msg_id, notify):
+        self.pinned.append(msg_id)
+        return NS(id=9000 + len(self.pinned))
+
     async def edit_message(self, to, msg_id, text, buttons=None):
+        if msg_id in self.deleted:
+            raise errors.MessageIdInvalidError(None)
         self.edits.append((msg_id, text))
 
     async def delete_messages(self, to, ids):
@@ -171,6 +177,73 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((self.root / "sort-now").exists())
         self.assertIn(str(self.inbox / "Film.2004.mkv"), self.client.sent[-1].text)
         self.assertNotIn(1, self.client.deleted)
+
+    async def panel_during_download(self):
+        """Two videos sent, the first one stuck at 10%, pinned message shown."""
+        for name in ("PANEL_EVERY", "PANEL_SETTLE"):
+            patch = mock.patch.object(bot, name, 0.01)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.client.gate = asyncio.Event()
+        self.workers.append(asyncio.create_task(self.bot.keep_panel()))
+        self.start()
+        await self.send(video())
+        await self.send(video(2, "B.mkv"))
+        await self.until(lambda: any(t.startswith("⬇️ 10% · Film.2004.mkv") for t in self.panel_texts()))
+        return self.store.get("panel")
+
+    def panel_texts(self):
+        panel = self.store.get("panel")
+        return ([m.text for m in self.client.sent if m.id == panel]
+                + [text for msg_id, text in self.client.edits if msg_id == panel])
+
+    async def test_pinned_progress(self):
+        panel = await self.panel_during_download()
+        self.assertEqual(self.client.pinned, [panel])
+        self.assertIn(9001, self.client.deleted)         # the "pinned" notice
+        self.assertIn("B.mkv", self.panel_texts()[-1])
+        self.client.gate.set()
+        await self.finish(2)
+        await self.until(lambda: self.store.get("panel") is None)
+        self.assertIn(panel, self.client.deleted)
+        self.assertEqual(self.client.pinned, [panel])    # one for the whole queue
+
+    async def test_pinned_progress_moves_on_after_cancel(self):
+        await self.panel_during_download()
+        await self.press("cancel:1")
+        await self.until(lambda: "10% · B.mkv" in self.panel_texts()[-1])
+        self.assertNotIn("Film.2004", self.panel_texts()[-1])
+
+    async def test_pinned_progress_returns_if_deleted(self):
+        panel = await self.panel_during_download()
+        self.client.deleted.append(panel)
+        await self.send(video(3, "C.mkv"))               # changes the text
+        await self.until(lambda: len(self.client.pinned) == 2)
+        self.assertNotEqual(self.store.get("panel"), panel)
+
+    async def test_pinned_progress_can_be_switched_off(self):
+        panel = await self.panel_during_download()
+        await self.press("set:progress")
+        await self.until(lambda: panel in self.client.deleted)
+        self.client.gate.set()
+        await self.finish(2)
+        self.assertEqual(self.client.pinned, [panel])
+
+    async def test_pinned_progress_is_cleaned_up_after_a_restart(self):
+        self.store.set("panel", 77)
+        self.workers.append(asyncio.create_task(self.bot.keep_panel()))
+        await self.until(lambda: 77 in self.client.deleted)
+
+    async def test_pinning_problems_do_not_stop_downloads(self):
+        self.client.pin_message = mock.AsyncMock(side_effect=RuntimeError)
+        await self.panel_during_download()
+        self.client.gate.set()
+        await self.finish(2)
+        self.assertEqual(self.files(), ["B.mkv", "Film.2004.mkv"])
+
+    def test_time_left(self):
+        self.assertEqual([bot.time_left(s) for s in (5, 130, 3900)],
+                         ["less than a minute left", "about 2 min left", "about 1 h 5 min left"])
 
     async def test_log_tells_the_whole_story(self):
         self.start()

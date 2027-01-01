@@ -588,12 +588,14 @@ everyone else.
 - **Send the film as a File, not as a Video.** Telegram may compress videos.
 - The original filename is kept. If it has none, the caption is used instead,
   so write something like `Der Untergang 2004`.
+- While anything is downloading, a message pinned at the top of the chat shows
+  the current film, speed, time left and queue. It disappears when all is done.
 - "Saved" means the file is in the inbox. If it doesn't show up in Jellyfin,
   see [what the inbox can't work out](#what-it-can-and-cant-work-out).
 
 | Command | What it does |
 |---|---|
-| `/settings` | size limit, duplicates, progress, delete your message when done |
+| `/settings` | size limit, duplicates, pinned progress, delete your message when done |
 | `/status` | current downloads and free space |
 | `/logs` | the last 30 log lines |
 

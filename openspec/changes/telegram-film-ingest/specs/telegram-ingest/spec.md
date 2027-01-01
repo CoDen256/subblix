@@ -98,6 +98,17 @@ A `/settings` menu with buttons SHALL control the size limit, duplicate handling
 - **THEN** the existing file SHALL NOT be overwritten
 - **AND** the duplicate setting SHALL decide whether the new file is skipped or saved under a numbered name
 
+### Requirement: The current download is always visible
+While videos are queued or downloading, the bot SHALL keep one pinned message showing the current film, its progress, speed and time left, and what comes next. It SHALL be removed when the queue is empty, and the owner SHALL be able to switch it off in `/settings`.
+
+#### Scenario: Several films
+- **WHEN** the owner sends several films
+- **THEN** a single pinned message SHALL follow the queue until the last one is done
+
+#### Scenario: Pinning fails
+- **WHEN** Telegram refuses to pin or edit the message
+- **THEN** downloads SHALL continue unaffected
+
 ### Requirement: Activity is logged and easy to inspect
 The bot SHALL log each step of a download, every refusal and every failure to the system journal, never including credentials or the text of strangers' messages. The host SHALL provide a `telegram-bot` command to view logs and to start, stop and restart the bot, and the chat SHALL provide `/logs` and a setting for more detail.
 

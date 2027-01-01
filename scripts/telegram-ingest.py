@@ -28,7 +28,8 @@ log = logging.getLogger("telegram-ingest")
 GB = 1024 ** 3
 CHUNK = 512 * 1024          # the most Telegram hands out per request
 CHUNK_TIMEOUT = 180         # longer than the rate-limit waits Telethon sleeps
-PROGRESS_EVERY = 5          # seconds between edits of the progress message
+PANEL_EVERY = 5             # seconds between updates of the pinned message
+PANEL_SETTLE = 1            # lets a burst of changes become one update
 RETRY_DELAYS = [10, 30, 120, 600]
 EXIT_BAD_CREDENTIALS = 78   # systemd is told not to restart on this one
 
@@ -172,6 +173,15 @@ def human(size):
     return f"{size / GB:.1f} GB" if size >= GB else f"{size / 1024 ** 2:.0f} MB"
 
 
+def time_left(seconds):
+    minutes = round(seconds / 60)
+    if minutes < 1:
+        return "less than a minute left"
+    if minutes < 60:
+        return f"about {minutes} min left"
+    return f"about {minutes // 60} h {minutes % 60} min left"
+
+
 # --- persistent state --------------------------------------------------------
 
 class Store:
@@ -256,7 +266,10 @@ class Bot:
         self.unacknowledged = set()   # jobs whose first reply isn't sent yet
         self.running = None           # (job id, task)
         self.received = 0             # bytes of the running download
-        self.progress_task = None
+        self.began = 0.0              # when the running download started
+        self.note_task = None         # marks a video's message as downloading
+        self.panel_wake = asyncio.Event()
+        self.panel_shown = None       # text currently in the pinned message
         self.strangers = set()
 
     # -- helpers --
@@ -308,15 +321,90 @@ class Bot:
             for i, folder in enumerate(self.folders):
                 mark = "● " if folder == job["folder"] else ""
                 rows.append([Button.inline(mark + Path(folder).name, f"to:{job['id']}:{i}")])
-        rows.append([Button.inline("Cancel", f"cancel:{job['id']}")])
+        rows.append([Button.inline("✖️ Cancel", f"cancel:{job['id']}")])
         return rows
 
     def job_text(self, job):
-        if job["state"] == "downloading":
-            pct = 100 * self.received // max(job["size"], 1)
-            return (f"Downloading {pct}% ({human(self.received)} of {human(job['size'])})\n"
-                    f"{job['name']}")
-        return f"Queued ({human(job['size'])})\n{job['name']}"
+        state = "⬇️ Downloading" if job["state"] == "downloading" else "⏳ Queued"
+        return f"{state} ({human(job['size'])})\n{job['name']}"
+
+    # -- the pinned message --
+
+    def panel_text(self, jobs):
+        """Progress and queue. Telegram shows the first line above the chat."""
+        now = next((j for j in jobs if self.running and j["id"] == self.running[0]), None)
+        waiting = [j for j in jobs if j is not now]
+        lines = []
+        if now:
+            size = max(now["size"], 1)
+            tenths = 10 * self.received // size
+            lines += [f"⬇️ {100 * self.received // size}% · {now['name']}", "",
+                      "▰" * tenths + "▱" * (10 - tenths),
+                      f"💾 {human(self.received)} of {human(size)}"]
+            took = time.monotonic() - self.began
+            if self.received and took > 2:
+                speed = self.received / took
+                lines.append(f"⚡ {speed / 1024 ** 2:.1f} MB/s, {time_left((size - self.received) / speed)}")
+        elif waiting:
+            lines.append(f"⏳ Waiting to start · {waiting[0]['name']}")
+            waiting = waiting[1:]
+        if waiting:
+            lines += ["", "⏳ Next:"]
+            lines += [f"• {j['name']} ({human(j['size'])})" for j in waiting[:5]]
+            if len(waiting) > 5:
+                lines.append(f"and {len(waiting) - 5} more")
+        return "\n".join(lines)
+
+    async def sync_panel(self):
+        """Bring the pinned message up to date. Returns whether there is one."""
+        jobs = self.store.active()
+        panel = self.store.get("panel")
+        if not jobs or not self.store.settings()["progress"]:
+            if panel:
+                await self.remove(panel)          # deleting it also unpins it
+                self.store.set("panel", None)
+            self.panel_shown = None
+            return False
+
+        text = self.panel_text(jobs)
+        buttons = None
+        if self.running:
+            buttons = [[Button.inline("✖️ Cancel this download", f"cancel:{self.running[0]}")]]
+        if panel:
+            if text == self.panel_shown:
+                return True
+            try:
+                await self.client.edit_message(self.owner, panel, text, buttons=buttons)
+            except errors.MessageNotModifiedError:
+                pass
+            except errors.MessageIdInvalidError:
+                panel = None                      # the owner deleted it
+            self.panel_shown = text
+        if not panel:
+            sent = await self.say(text, buttons=buttons, silent=True)
+            if sent:
+                self.store.set("panel", sent.id)
+                self.panel_shown = text
+                notice = await self.client.pin_message(self.owner, sent.id, notify=False)
+                if notice:
+                    await self.remove(notice.id)  # "subblix pinned a message"
+        return True
+
+    async def keep_panel(self):
+        """The only place that touches the pinned message, so edits can't race."""
+        while True:
+            self.panel_wake.clear()
+            try:
+                live = await self.sync_panel()
+            except Exception as e:
+                # Only cosmetic: it must never get in the way of a download.
+                log.warning("Could not update the pinned message: %s", type(e).__name__)
+                live = True
+            try:
+                await asyncio.wait_for(self.panel_wake.wait(), PANEL_EVERY if live else None)
+            except TimeoutError:
+                continue
+            await asyncio.sleep(PANEL_SETTLE)
 
     # -- incoming messages --
 
@@ -339,7 +427,7 @@ class Bot:
                 await self.accept(message)
             else:
                 log.info("Refused message %s: not a video", message.id)
-                await self.say("I only accept video files.", reply_to=message.id)
+                await self.say("🎬 I only accept video files.", reply_to=message.id)
             return
         command = (message.raw_text or "").split(maxsplit=1)[:1]
         known = command and command[0] in ("/settings", "/status", "/logs", "/help", "/start")
@@ -381,7 +469,7 @@ class Bot:
                            "To keep both, change Duplicates in /settings.")
         if refusal:
             log.info("Refused %s: %s", name, refusal.splitlines()[0])
-            await self.say(refusal, reply_to=message.id)
+            await self.say(f"⚠️ {refusal}", reply_to=message.id)
             return
 
         job_id = self.store.add(message.id, name, size, folder)
@@ -400,6 +488,7 @@ class Bot:
         finally:
             self.unacknowledged.discard(job_id)
             self.wake.set()
+            self.panel_wake.set()
 
     # -- buttons --
 
@@ -436,8 +525,9 @@ class Bot:
             self.running[1].cancel()      # the worker removes the partial file
         else:
             self.part(job_id).unlink(missing_ok=True)
-        await self.stop_progress(job_id)
-        await self.edit(job["status_msg"], f"Cancelled\n{job['name']}")
+        self.panel_wake.set()
+        await self.drop_note(job_id)
+        await self.edit(job["status_msg"], f"🚫 Cancelled\n{job['name']}")
         return "Cancelled."
 
     async def retry(self, job_id):
@@ -449,6 +539,7 @@ class Bot:
         job = self.store.job(job_id)
         await self.edit(job["status_msg"], self.job_text(job), self.job_buttons(job))
         self.wake.set()
+        self.panel_wake.set()
         return "Trying again."
 
     async def redirect(self, job_id, index):
@@ -467,38 +558,38 @@ class Bot:
     # -- texts and settings --
 
     def help_text(self):
-        return ("Send me a video and I'll save it to the server.\n\n"
-                "Send it as a File, not as a Video, otherwise Telegram may compress it. "
+        return ("🎬 Send me a video and I'll save it to the server.\n\n"
+                "📎 Send it as a File, not as a Video, otherwise Telegram may compress it. "
                 "If the file has no proper name, put the film's title and year in the caption.\n\n"
-                "/status - what's downloading, and free space\n"
-                "/settings - change how I behave\n"
-                "/logs - what I've been doing lately")
+                "📊 /status - what's downloading, and free space\n"
+                "⚙️ /settings - change how I behave\n"
+                "📜 /logs - what I've been doing lately")
 
     def status_text(self):
         jobs = self.store.active()
-        lines = [self.job_text(j) for j in jobs] or ["Nothing is downloading."]
-        lines.append(f"Space available for new films: {human(max(self.spare_bytes(), 0))}")
+        lines = [self.panel_text(jobs) or "😴 Nothing is downloading."]
+        lines.append(f"💾 Space available for new films: {human(max(self.spare_bytes(), 0))}")
         return "\n\n".join(lines)
 
     def settings_text(self):
-        return f"Settings\n\nSaving to: {self.default_folder()}\nTap a button to change it."
+        return f"⚙️ Settings\n\n📂 Saving to: {self.default_folder()}\nTap a button to change it."
 
     def settings_buttons(self):
         s = self.store.settings()
         rows = [
-            [Button.inline(f"Size limit: {s['max_gb']} GB" if s["max_gb"] else "Size limit: none",
+            [Button.inline(f"📏 Size limit: {s['max_gb']} GB" if s["max_gb"] else "📏 Size limit: none",
                            "set:max_gb")],
-            [Button.inline("Duplicates: " + ("keep both" if s["duplicates"] == "keep" else "skip"),
+            [Button.inline("👯 Duplicates: " + ("keep both" if s["duplicates"] == "keep" else "skip"),
                            "set:duplicates")],
-            [Button.inline("Show progress: " + ("on" if s["progress"] else "off"),
+            [Button.inline("📌 Pin live progress: " + ("on" if s["progress"] else "off"),
                            "set:progress")],
-            [Button.inline("Delete my message when done: " + ("on" if s["delete_after"] else "off"),
+            [Button.inline("🧹 Delete my message when done: " + ("on" if s["delete_after"] else "off"),
                            "set:delete_after")],
-            [Button.inline("Detailed logs: " + ("on" if s["detailed_logs"] else "off"),
+            [Button.inline("🔍 Detailed logs: " + ("on" if s["detailed_logs"] else "off"),
                            "set:detailed_logs")],
         ]
         if len(self.folders) > 1:
-            rows.append([Button.inline(f"Folder: {Path(self.default_folder()).name}",
+            rows.append([Button.inline(f"📂 Folder: {Path(self.default_folder()).name}",
                                        "set:folder")])
         return rows
 
@@ -520,6 +611,7 @@ class Bot:
         if key == "detailed_logs":
             set_log_detail(value)
         log.info("Setting %s changed from %s to %s", key, s[key], value)
+        self.panel_wake.set()
 
     # -- downloading --
 
@@ -562,6 +654,8 @@ class Bot:
                  job_id, job["name"], human(job["size"]), job["attempts"] + 1)
         task = asyncio.create_task(self.process(job_id))
         self.running = (job_id, task)
+        self.began = time.monotonic()
+        self.panel_wake.set()
         try:
             await task
         except asyncio.CancelledError:
@@ -592,6 +686,7 @@ class Bot:
         finally:
             self.running = None
             self.received = 0
+            self.panel_wake.set()
             self.part(job_id).unlink(missing_ok=True)
 
     def postpone(self, job_id, seconds):
@@ -605,9 +700,9 @@ class Bot:
             return                        # cancelled in the meantime
         self.store.update(job_id, state="failed")
         log.error("[%s] Gave up on %s: %s", job_id, job["name"], reason)
-        await self.stop_progress(job_id)
-        sent = await self.say(f"Download failed\n{job['name']}\n\n{reason}", reply_to=job["msg_id"],
-                              buttons=[[Button.inline("Retry", f"retry:{job_id}")]])
+        await self.drop_note(job_id)
+        sent = await self.say(f"❌ Download failed\n{job['name']}\n\n{reason}", reply_to=job["msg_id"],
+                              buttons=[[Button.inline("🔄 Retry", f"retry:{job_id}")]])
         if sent:
             if job["status_msg"]:
                 await self.remove(job["status_msg"])
@@ -622,15 +717,18 @@ class Bot:
         if job["size"] > self.spare_bytes(ignore_queue=True):
             raise PermanentError("Not enough disk space left.")
 
+        # In the background: a rate-limited edit must not stall the download.
+        self.note_task = asyncio.create_task(
+            self.edit(job["status_msg"], self.job_text(job), self.job_buttons(job)))
         part = self.part(job_id)
-        began = time.monotonic()
+        self.began = time.monotonic()
         with open(part, "wb") as f:
             await self.fetch(message, f, job)
             f.flush()
             await asyncio.to_thread(os.fsync, f.fileno())
         if self.received != job["size"]:
             raise OSError(f"got {self.received} bytes instead of {job['size']}")
-        took = max(time.monotonic() - began, 0.001)
+        took = max(time.monotonic() - self.began, 0.001)
         log.info("[%s] Download complete: %s in %.0f s (%.1f MB/s), size verified",
                  job_id, human(self.received), took, self.received / took / 1024 ** 2)
 
@@ -648,28 +746,27 @@ class Bot:
             except OSError as e:
                 log.warning("Could not start sorting, the timer will do it: %s", e)
 
-        await self.stop_progress(job_id)
+        await self.drop_note(job_id)
         await self.report(job, target, settings)
 
     async def report(self, job, target, settings):
         if not target:
             log.info("[%s] Skipped, the name is taken: %s", job["id"], job["name"])
-            await self.say(f"Skipped, a file with this name appeared meanwhile\n{job['name']}",
+            await self.say(f"⚠️ Skipped, a file with this name appeared meanwhile\n{job['name']}",
                            reply_to=job["msg_id"])
         else:
             log.info("[%s] Saved %s", job["id"], target)
             delete = settings["delete_after"]
-            sent = await self.say(f"Saved ({human(job['size'])})\n{target}",
+            sent = await self.say(f"✅ Saved ({human(job['size'])})\n{target}",
                                   reply_to=None if delete else job["msg_id"])
             if delete and sent and not await self.remove(job["msg_id"]):
-                await self.say("I couldn't delete your message.", reply_to=job["msg_id"])
+                await self.say("⚠️ I couldn't delete your message.", reply_to=job["msg_id"])
         if job["status_msg"]:
             await self.remove(job["status_msg"])
 
     async def fetch(self, message, f, job):
         chunks = self.client.iter_download(message, request_size=CHUNK, file_size=job["size"])
         chunks = chunks.__aiter__()
-        last = 0.0
         logged = 0
         while True:
             try:
@@ -683,28 +780,15 @@ class Bot:
                 logged = tenth
                 log.info("[%s] %d%% (%s of %s)", job["id"], 10 * tenth,
                          human(self.received), human(job["size"]))
-            if time.monotonic() - last >= PROGRESS_EVERY:
-                last = time.monotonic()
-                self.show_progress(job["id"])
 
-    def show_progress(self, job_id):
-        # In the background: a rate-limited edit must not stall the download.
-        if not self.store.settings()["progress"]:
-            return
-        if self.progress_task and not self.progress_task.done():
-            return
-        job = self.store.job(job_id)
-        self.progress_task = asyncio.create_task(
-            self.edit(job["status_msg"], self.job_text(job), self.job_buttons(job)))
-
-    async def stop_progress(self, job_id):
-        """Make sure a late progress edit can't overwrite the final message."""
+    async def drop_note(self, job_id):
+        """Make sure a late "Downloading" can't overwrite the final message."""
         if self.running and self.running[0] != job_id:
             return
-        if self.progress_task:
-            self.progress_task.cancel()
-            await asyncio.wait([self.progress_task])
-            self.progress_task = None
+        if self.note_task:
+            self.note_task.cancel()
+            await asyncio.wait([self.note_task])
+            self.note_task = None
 
 
 # --- startup -----------------------------------------------------------------
@@ -715,6 +799,7 @@ def prepare_session(store, state_dir, bot_id):
         for f in state_dir.glob("bot.session*"):
             f.unlink()
         store.forget_jobs()
+        store.set("panel", None)
         store.set("bot_id", bot_id)
     return str(state_dir / "bot.session")
 
@@ -791,12 +876,14 @@ async def serve(client, bot, token):
     log.info("Connected as @%s, ready for videos", me.username)
     worker = asyncio.create_task(bot.work())
     listener = asyncio.create_task(client.run_until_disconnected())
+    panel = asyncio.create_task(bot.keep_panel())
     try:
         done, _ = await asyncio.wait({worker, listener}, return_when=asyncio.FIRST_COMPLETED)
     finally:
         worker.cancel()
         listener.cancel()
-        await asyncio.gather(worker, listener, return_exceptions=True)
+        panel.cancel()
+        await asyncio.gather(worker, listener, panel, return_exceptions=True)
     for task in done:
         task.result()                     # raises if it crashed
     log.error("Disconnected from Telegram")

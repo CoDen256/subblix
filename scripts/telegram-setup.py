@@ -192,8 +192,8 @@ async def configure(old):
         try:
             await client.send_message(
                 config["owner_id"],
-                "All set. Send me a film as a File and I'll put it in the inbox.\n\n"
-                "/settings changes how I behave, /help explains the rest.")
+                "🎉 All set. Send me a film as a File and I'll put it in the inbox.\n\n"
+                "⚙️ /settings changes how I behave, /help explains the rest.")
         except (errors.RPCError, ValueError):
             print("The bot is running, but couldn't message you. Send it /start in Telegram.")
     finally:
